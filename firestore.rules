@@ -548,12 +548,16 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'nextStudentNumber', 'nextEnrollmentSeq', 'updatedAt'
             ]) &&
-            incoming().nextStudentNumber is int &&
-            incoming().nextStudentNumber >= 1 &&
-            incoming().nextStudentNumber <= 9999999 &&
-            incoming().nextEnrollmentSeq is int &&
-            incoming().nextEnrollmentSeq >= 1 &&
-            incoming().nextEnrollmentSeq <= 9999999
+            (!('nextStudentNumber' in incoming()) || (
+              incoming().nextStudentNumber is int &&
+              incoming().nextStudentNumber >= 1 &&
+              incoming().nextStudentNumber <= 9999999
+            )) &&
+            (!('nextEnrollmentSeq' in incoming()) || (
+              incoming().nextEnrollmentSeq is int &&
+              incoming().nextEnrollmentSeq >= 1 &&
+              incoming().nextEnrollmentSeq <= 9999999
+            ))
           ) ||
           (
             isValidInstitution(incoming()) &&
@@ -856,25 +860,44 @@ service cloud.firestore {
     // =========================================================================
     // COLLECTION: enrollments (Isolated by institutionId + Immutable Creator Audit)
     // =========================================================================
+    function offeringDocMatches(offData, data) {
+      return offData.institutionId == data.institutionId &&
+        offData.year == data.year &&
+        (!('shift' in offData) ||
+          offData.shift == '' ||
+          offData.shift.trim().lower() == data.shift.trim().lower());
+    }
+
     function enrollmentStudentMatches(data) {
-      let stuDoc = getAfter(/databases/$(database)/documents/students/$(data.studentId));
-      return stuDoc != null &&
-        stuDoc.data.institutionId == data.institutionId;
+      return (
+        exists(/databases/$(database)/documents/students/$(data.studentId)) &&
+        get(/databases/$(database)/documents/students/$(data.studentId)).data.institutionId == data.institutionId
+      ) || (
+        existsAfter(/databases/$(database)/documents/students/$(data.studentId)) &&
+        getAfter(/databases/$(database)/documents/students/$(data.studentId)).data.institutionId == data.institutionId
+      );
     }
 
     function enrollmentYearMatches(data) {
-      let yearDoc = get(/databases/$(database)/documents/academicYears/$(data.academicYearDocId));
-      return yearDoc != null &&
-        yearDoc.data.institutionId == data.institutionId &&
-        yearDoc.data.year == data.year;
+      return (
+        exists(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)) &&
+        get(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)).data.institutionId == data.institutionId &&
+        get(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)).data.year == data.year
+      ) || (
+        existsAfter(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)) &&
+        getAfter(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)).data.institutionId == data.institutionId &&
+        getAfter(/databases/$(database)/documents/academicYears/$(data.academicYearDocId)).data.year == data.year
+      );
     }
 
     function enrollmentOfferingMatches(data) {
-      let offDoc = get(/databases/$(database)/documents/courseOfferings/$(data.offeringId));
-      return offDoc != null &&
-        offDoc.data.institutionId == data.institutionId &&
-        offDoc.data.year == data.year &&
-        offDoc.data.shift == data.shift;
+      return (
+        exists(/databases/$(database)/documents/courseOfferings/$(data.offeringId)) &&
+        offeringDocMatches(get(/databases/$(database)/documents/courseOfferings/$(data.offeringId)).data, data)
+      ) || (
+        existsAfter(/databases/$(database)/documents/courseOfferings/$(data.offeringId)) &&
+        offeringDocMatches(getAfter(/databases/$(database)/documents/courseOfferings/$(data.offeringId)).data, data)
+      );
     }
 
     match /enrollments/{enrollmentId} {

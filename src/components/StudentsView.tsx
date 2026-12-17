@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { exportStudentHistoryToExcel } from '../lib/excelExport';
+import { SyncStatusBadge } from './SyncStatusBadge';
 import {
   buildDefaultTemplateConfig,
   collectDistinctShifts,
@@ -48,6 +49,7 @@ interface StudentsViewProps {
     entityLabel: string;
     summary: string;
   }) => Promise<void>;
+  onOpenSyncPanel?: () => void;
 }
 
 function yesNoText(val?: string): string {
@@ -73,6 +75,7 @@ export function StudentsView({
   onPreviewFichaPdf,
   onOpenBulkPdf,
   onLogDocumentActivity,
+  onOpenSyncPanel,
 }: StudentsViewProps) {
   const templateConfig = useMemo(
     () => institution.templateConfig || buildDefaultTemplateConfig(institution.educationLevel),
@@ -313,6 +316,15 @@ export function StudentsView({
                           ? `Último: ${latest.year} — ${latest.courseName} "${latest.division}" · Turno ${formatShiftLabel(latest.shift)}`
                           : 'Sin inscripciones registradas'}
                       </div>
+                      {stu.syncStatus && stu.syncStatus !== 'synced' && (
+                        <div className="mt-1">
+                          <SyncStatusBadge
+                            status={stu.syncStatus}
+                            errorMessage={stu.syncError}
+                            onClick={onOpenSyncPanel}
+                          />
+                        </div>
+                      )}
                     </button>
 
                     <div className="flex flex-col items-end gap-1.5 shrink-0">
@@ -351,8 +363,17 @@ export function StudentsView({
                           DNI {activeStudent.dni}
                         </span>
                       </div>
-                      <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-0.5">
-                        {activeStudent.lastName}, {activeStudent.firstName}
+                      <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 mt-0.5 flex flex-wrap items-center gap-2">
+                        <span>
+                          {activeStudent.lastName}, {activeStudent.firstName}
+                        </span>
+                        {activeStudent.syncStatus && activeStudent.syncStatus !== 'synced' && (
+                          <SyncStatusBadge
+                            status={activeStudent.syncStatus}
+                            errorMessage={activeStudent.syncError}
+                            onClick={onOpenSyncPanel}
+                          />
+                        )}
                       </h2>
                     </div>
 
@@ -950,6 +971,13 @@ export function StudentsView({
                               <span className="text-xs text-slate-500 dark:text-slate-400">
                                 · {item.orientation}
                               </span>
+                              {item.syncStatus && item.syncStatus !== 'synced' && (
+                                <SyncStatusBadge
+                                  status={item.syncStatus}
+                                  errorMessage={item.syncError}
+                                  onClick={onOpenSyncPanel}
+                                />
+                              )}
                             </div>
 
                             {permissions.canGeneratePdf && (

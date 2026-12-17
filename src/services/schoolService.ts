@@ -13,7 +13,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   buildDefaultTemplateConfig,
   buildOfferingsTemplateForLevel,
@@ -27,6 +27,7 @@ import {
 import {
   createEmptyExtendedInfo,
   FIELD_LIMITS,
+  REGEX_PATTERNS,
   type AcademicYear,
   type AccountStatus,
   type AppUser,
@@ -214,7 +215,7 @@ function sanitizeExtendedInfo(ext?: Partial<StudentExtendedInfo>): StudentExtend
   };
 }
 
-function makeDocId(prefix: string): string {
+export function makeDocId(prefix: string): string {
   const randomPart =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
@@ -308,7 +309,55 @@ export async function resolveAuthenticatedSession(firebaseUser: FirebaseUser): P
   try {
     const userSnap = await getDoc(doc(db, 'users', uid));
     if (userSnap.exists()) {
-      const appUser: AppUser = { id: userSnap.id, ...(userSnap.data() as Omit<AppUser, 'id'>) };
+      const raw = userSnap.data() as Partial<Omit<AppUser, 'id'>>;
+      const isBootstrapAdmin = email === BOOTSTRAP_ADMIN_EMAIL;
+      const resolvedRole: UserRole = isBootstrapAdmin
+        ? 'ADMINISTRADOR_GENERAL'
+        : raw.role || 'CONSULTA';
+      const resolvedStatus: AccountStatus = isBootstrapAdmin
+        ? 'active'
+        : raw.status || 'inactive';
+      const resolvedPermissions = sanitizePermissions(raw.permissions, resolvedRole);
+
+      const appUser: AppUser = {
+        id: userSnap.id,
+        uid: raw.uid || userSnap.id,
+        fullName: clampString(raw.fullName, FIELD_LIMITS.name) || displayName,
+        username: clampString(raw.username, FIELD_LIMITS.username) || defaultUsername,
+        email: clampString(raw.email, FIELD_LIMITS.email).toLowerCase() || email,
+        jobTitle: clampString(raw.jobTitle, FIELD_LIMITS.jobTitle) || (isBootstrapAdmin ? 'Administrador General del Sistema' : ''),
+        institutionId: raw.institutionId || LEGACY_LOS_BULACIO_INSTITUTION_ID,
+        role: resolvedRole,
+        status: resolvedStatus,
+        permissions: resolvedPermissions,
+        createdAt: raw.createdAt ?? null,
+        updatedAt: raw.updatedAt ?? null,
+      };
+
+      // Self-heal bootstrap General Admin profile if stale fields exist in Firestore
+      if (
+        isBootstrapAdmin &&
+        (raw.role !== 'ADMINISTRADOR_GENERAL' ||
+          raw.status !== 'active' ||
+          raw.uid !== uid ||
+          !raw.permissions?.canCreateEnrollments)
+      ) {
+        try {
+          await updateDoc(doc(db, 'users', uid), {
+            fullName: appUser.fullName,
+            username: appUser.username,
+            jobTitle: appUser.jobTitle,
+            institutionId: appUser.institutionId,
+            role: 'ADMINISTRADOR_GENERAL' as UserRole,
+            status: 'active' as AccountStatus,
+            permissions: getDefaultPermissionsForRole('ADMINISTRADOR_GENERAL'),
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Non-blocking: isBootstrapGeneralAdmin() in Firestore rules still grants full authority
+        }
+      }
+
       if (appUser.status !== 'active') {
         return { status: 'inactive', user: appUser };
       }
@@ -1190,7 +1239,7 @@ export async function copyOfferingsToYear(params: {
 const VALID_ENROLLMENT_TYPES = ['Ingresante', 'Reinscripción', 'Pase', 'Repitente'] as const;
 const VALID_ENROLLMENT_STATUSES = ['Confirmada', 'Pendiente', 'Baja', 'Egresado'] as const;
 
-function validateAndResolveEnrollmentShift(params: {
+export function validateAndResolveEnrollmentShift(params: {
   requestedShift: string | undefined | null;
   offering: CourseOffering;
   institution?: Institution;
@@ -1225,7 +1274,7 @@ function validateAndResolveEnrollmentShift(params: {
   return offeringShift;
 }
 
-function sanitizeOfferingSnapshot(offering: CourseOffering, validatedShift: SchoolShift) {
+export function sanitizeOfferingSnapshot(offering: CourseOffering, validatedShift: SchoolShift) {
   return {
     offeringId: offering.id,
     courseOrder: clampInt(offering.courseOrder, 1, 20, 1),
@@ -1237,25 +1286,25 @@ function sanitizeOfferingSnapshot(offering: CourseOffering, validatedShift: Scho
   };
 }
 
-function sanitizeEnrollmentType(raw: string | undefined | null) {
+export function sanitizeEnrollmentType(raw: string | undefined | null) {
   const val = (raw ?? '').trim();
   return (VALID_ENROLLMENT_TYPES as readonly string[]).includes(val)
     ? (val as (typeof VALID_ENROLLMENT_TYPES)[number])
     : 'Ingresante';
 }
 
-function sanitizeEnrollmentStatus(raw: string | undefined | null) {
+export function sanitizeEnrollmentStatus(raw: string | undefined | null) {
   const val = (raw ?? '').trim();
   return (VALID_ENROLLMENT_STATUSES as readonly string[]).includes(val)
     ? (val as (typeof VALID_ENROLLMENT_STATUSES)[number])
     : 'Confirmada';
 }
 
-function getActorDisplayName(actor: AppUser): string {
+export function getActorDisplayName(actor: AppUser): string {
   return clampString(actor.fullName, FIELD_LIMITS.name) || clampString(actor.email, FIELD_LIMITS.name) || 'Usuario';
 }
 
-function sanitizeStudentFields(input: StudentFormInput) {
+export function sanitizeStudentFields(input: StudentFormInput) {
   return {
     dni: sanitizeDni(input.dni),
     lastName: clampString(input.lastName, FIELD_LIMITS.name) || 'Sin apellido',
@@ -1286,8 +1335,23 @@ export async function createNewStudentAndEnrollment(params: {
   offering: CourseOffering;
   studentInput: StudentFormInput;
   enrollmentInput: EnrollmentFormInput;
+  presetStudentId?: string;
+  presetPermanentCode?: string;
+  presetEnrollmentNumber?: string;
+  skipIfStudentExists?: boolean;
 }): Promise<{ studentId: string; enrollmentId: string; permanentCode: string; enrollmentNumber: string }> {
-  const { institution, actor, academicYear, offering, studentInput, enrollmentInput } = params;
+  const {
+    institution,
+    actor,
+    academicYear,
+    offering,
+    studentInput,
+    enrollmentInput,
+    presetStudentId,
+    presetPermanentCode,
+    presetEnrollmentNumber,
+    skipIfStudentExists = false,
+  } = params;
 
   if (academicYear.institutionId !== institution.id) {
     throw new Error('El ciclo lectivo seleccionado no pertenece a la institución activa.');
@@ -1305,11 +1369,21 @@ export async function createNewStudentAndEnrollment(params: {
     institution,
   });
 
+  const actorUid = auth.currentUser?.uid || actor.uid;
   const cleanYear = clampInt(academicYear.year, FIELD_LIMITS.yearMin, FIELD_LIMITS.yearMax, INITIAL_BOOTSTRAP_YEAR);
-  const studentId = makeDocId('stu');
-  const permanentCode = formatPermanentCode(institution.nextStudentNumber || 1);
+  const studentId =
+    presetStudentId && REGEX_PATTERNS.docId.test(presetStudentId)
+      ? presetStudentId.slice(0, FIELD_LIMITS.id)
+      : makeDocId('stu');
+  const permanentCode =
+    presetPermanentCode && REGEX_PATTERNS.permanentCode.test(presetPermanentCode)
+      ? presetPermanentCode.slice(0, FIELD_LIMITS.permanentCode)
+      : formatPermanentCode(institution.nextStudentNumber || 1);
   const enrollmentSeq = institution.nextEnrollmentSeq || 1;
-  const enrollmentNumber = formatEnrollmentNumber(cleanYear, enrollmentSeq);
+  const enrollmentNumber =
+    presetEnrollmentNumber && presetEnrollmentNumber.trim().length > 0
+      ? clampString(presetEnrollmentNumber, FIELD_LIMITS.enrollmentNumber)
+      : formatEnrollmentNumber(cleanYear, enrollmentSeq);
   const enrollmentId = buildEnrollmentDocId(studentId, cleanYear);
   const cleanStudent = sanitizeStudentFields(studentInput);
   const cleanOffering = sanitizeOfferingSnapshot(offering, validatedShift);
@@ -1317,70 +1391,85 @@ export async function createNewStudentAndEnrollment(params: {
   const cleanType = sanitizeEnrollmentType(enrollmentInput.enrollmentType);
   const cleanStatus = sanitizeEnrollmentStatus(enrollmentInput.status);
 
-  const batch = writeBatch(db);
+  // Step 1: Persist the permanent student record first so enrollment relational rules
+  // verify an already-committed student document (no fragile cross-collection getAfter dependency).
+  let createdStudentNow = false;
+  if (!skipIfStudentExists) {
+    try {
+      await setDoc(doc(db, 'students', studentId), {
+        institutionId: institution.id,
+        ownerId: actorUid,
+        permanentCode,
+        ...cleanStudent,
+        createdByUid: actorUid,
+        createdByName: actorName,
+        updatedByUid: actorUid,
+        updatedByName: actorName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createdStudentNow = true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `students/${studentId}`);
+    }
+  }
 
-  batch.set(doc(db, 'students', studentId), {
-    institutionId: institution.id,
-    ownerId: actor.uid,
-    permanentCode,
-    ...cleanStudent,
-    createdByUid: actor.uid,
-    createdByName: actorName,
-    updatedByUid: actor.uid,
-    updatedByName: actorName,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'enrollments', enrollmentId), {
-    institutionId: institution.id,
-    ownerId: actor.uid,
-    enrollmentNumber,
-    studentId,
-    studentPermanentCode: permanentCode,
-    academicYearDocId: academicYear.id,
-    year: cleanYear,
-    ...cleanOffering,
-    enrollmentType: cleanType,
-    status: cleanStatus,
-    enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
-    docDni: Boolean(enrollmentInput.docDni),
-    docBirthCert: Boolean(enrollmentInput.docBirthCert),
-    docSchoolCert: Boolean(enrollmentInput.docSchoolCert),
-    docMedical: Boolean(enrollmentInput.docMedical),
-    docCuil: Boolean(enrollmentInput.docCuil),
-    docPhoto: Boolean(enrollmentInput.docPhoto),
-    isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
-    observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
-    studentDni: cleanStudent.dni,
-    studentLastName: cleanStudent.lastName,
-    studentFirstName: cleanStudent.firstName,
-    snapshotAddress: cleanStudent.address,
-    snapshotLocality: cleanStudent.locality,
-    snapshotPhone: cleanStudent.phone,
-    snapshotGuardianName: cleanStudent.guardianName,
-    snapshotGuardianRelation: cleanStudent.guardianRelation,
-    snapshotGuardianDni: cleanStudent.guardianDni,
-    snapshotGuardianPhone: cleanStudent.guardianPhone,
-    createdByUid: actor.uid,
-    createdByName: actorName,
-    updatedByUid: actor.uid,
-    updatedByName: actorName,
-    lastModificationType: 'Creación' as ModificationType,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.update(doc(db, 'institutions', institution.id), {
-    nextStudentNumber: clampInt((institution.nextStudentNumber || 1) + 1, 1, 9999999, 2),
-    nextEnrollmentSeq: clampInt(enrollmentSeq + 1, 1, 9999999, 2),
-    updatedAt: serverTimestamp(),
-  });
-
+  // Step 2: Persist the enrollment document; roll back the student document only if created in this call.
   try {
-    await batch.commit();
+    await setDoc(doc(db, 'enrollments', enrollmentId), {
+      institutionId: institution.id,
+      ownerId: actorUid,
+      enrollmentNumber,
+      studentId,
+      studentPermanentCode: permanentCode,
+      academicYearDocId: academicYear.id,
+      year: cleanYear,
+      ...cleanOffering,
+      enrollmentType: cleanType,
+      status: cleanStatus,
+      enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
+      docDni: Boolean(enrollmentInput.docDni),
+      docBirthCert: Boolean(enrollmentInput.docBirthCert),
+      docSchoolCert: Boolean(enrollmentInput.docSchoolCert),
+      docMedical: Boolean(enrollmentInput.docMedical),
+      docCuil: Boolean(enrollmentInput.docCuil),
+      docPhoto: Boolean(enrollmentInput.docPhoto),
+      isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
+      observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
+      studentDni: cleanStudent.dni,
+      studentLastName: cleanStudent.lastName,
+      studentFirstName: cleanStudent.firstName,
+      snapshotAddress: cleanStudent.address,
+      snapshotLocality: cleanStudent.locality,
+      snapshotPhone: cleanStudent.phone,
+      snapshotGuardianName: cleanStudent.guardianName,
+      snapshotGuardianRelation: cleanStudent.guardianRelation,
+      snapshotGuardianDni: cleanStudent.guardianDni,
+      snapshotGuardianPhone: cleanStudent.guardianPhone,
+      createdByUid: actorUid,
+      createdByName: actorName,
+      updatedByUid: actorUid,
+      updatedByName: actorName,
+      lastModificationType: 'Creación' as ModificationType,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `enrollments/${enrollmentId}`);
+    if (createdStudentNow) {
+      await deleteDoc(doc(db, 'students', studentId)).catch(() => {});
+    }
+    handleFirestoreError(error, OperationType.CREATE, `enrollments/${enrollmentId}`);
+  }
+
+  // Step 3: Increment institutional sequence counters independently (non-blocking)
+  try {
+    await updateDoc(doc(db, 'institutions', institution.id), {
+      nextStudentNumber: clampInt((institution.nextStudentNumber || 1) + 1, 1, 9999999, 2),
+      nextEnrollmentSeq: clampInt(enrollmentSeq + 1, 1, 9999999, 2),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('No se pudieron actualizar los contadores secuenciales de la institución:', error);
   }
 
   await recordAuditLog({
@@ -1390,7 +1479,7 @@ export async function createNewStudentAndEnrollment(params: {
     entityId: enrollmentId,
     entityLabel: `${cleanStudent.lastName}, ${cleanStudent.firstName} (${enrollmentNumber})`,
     summary: `Nueva inscripción en ${cleanOffering.courseName} "${cleanOffering.division}" · Turno ${cleanOffering.shift} (${cleanYear}) · Legajo ${permanentCode}.`,
-    actor,
+    actor: { ...actor, uid: actorUid },
   });
 
   return { studentId, enrollmentId, permanentCode, enrollmentNumber };
@@ -1404,8 +1493,18 @@ export async function reenrollExistingStudent(params: {
   academicYear: AcademicYear;
   offering: CourseOffering;
   enrollmentInput: EnrollmentFormInput;
+  presetEnrollmentNumber?: string;
 }): Promise<{ enrollmentId: string; enrollmentNumber: string }> {
-  const { institution, actor, student, updatedStudentInput, academicYear, offering, enrollmentInput } = params;
+  const {
+    institution,
+    actor,
+    student,
+    updatedStudentInput,
+    academicYear,
+    offering,
+    enrollmentInput,
+    presetEnrollmentNumber,
+  } = params;
 
   if (student.institutionId !== institution.id) {
     throw new Error('El alumno seleccionado no pertenece a la institución activa.');
@@ -1446,71 +1545,82 @@ export async function reenrollExistingStudent(params: {
     }
   }
 
+  const actorUid = auth.currentUser?.uid || actor.uid;
   const enrollmentSeq = institution.nextEnrollmentSeq || 1;
-  const enrollmentNumber = formatEnrollmentNumber(cleanYear, enrollmentSeq);
+  const enrollmentNumber =
+    presetEnrollmentNumber && presetEnrollmentNumber.trim().length > 0
+      ? clampString(presetEnrollmentNumber, FIELD_LIMITS.enrollmentNumber)
+      : formatEnrollmentNumber(cleanYear, enrollmentSeq);
   const cleanStudent = sanitizeStudentFields(updatedStudentInput);
   const cleanOffering = sanitizeOfferingSnapshot(offering, validatedShift);
   const actorName = getActorDisplayName(actor);
   const cleanType = sanitizeEnrollmentType(enrollmentInput.enrollmentType);
   const cleanStatus = sanitizeEnrollmentStatus(enrollmentInput.status);
 
-  const batch = writeBatch(db);
-
-  batch.update(doc(db, 'students', student.id), {
-    ...cleanStudent,
-    updatedByUid: actor.uid,
-    updatedByName: actorName,
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.set(doc(db, 'enrollments', enrollmentId), {
-    institutionId: institution.id,
-    ownerId: actor.uid,
-    enrollmentNumber,
-    studentId: student.id,
-    studentPermanentCode: student.permanentCode,
-    academicYearDocId: academicYear.id,
-    year: cleanYear,
-    ...cleanOffering,
-    enrollmentType: cleanType,
-    status: cleanStatus,
-    enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
-    docDni: Boolean(enrollmentInput.docDni),
-    docBirthCert: Boolean(enrollmentInput.docBirthCert),
-    docSchoolCert: Boolean(enrollmentInput.docSchoolCert),
-    docMedical: Boolean(enrollmentInput.docMedical),
-    docCuil: Boolean(enrollmentInput.docCuil),
-    docPhoto: Boolean(enrollmentInput.docPhoto),
-    isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
-    observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
-    studentDni: cleanStudent.dni,
-    studentLastName: cleanStudent.lastName,
-    studentFirstName: cleanStudent.firstName,
-    snapshotAddress: cleanStudent.address,
-    snapshotLocality: cleanStudent.locality,
-    snapshotPhone: cleanStudent.phone,
-    snapshotGuardianName: cleanStudent.guardianName,
-    snapshotGuardianRelation: cleanStudent.guardianRelation,
-    snapshotGuardianDni: cleanStudent.guardianDni,
-    snapshotGuardianPhone: cleanStudent.guardianPhone,
-    createdByUid: actor.uid,
-    createdByName: actorName,
-    updatedByUid: actor.uid,
-    updatedByName: actorName,
-    lastModificationType: 'Creación' as ModificationType,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-
-  batch.update(doc(db, 'institutions', institution.id), {
-    nextEnrollmentSeq: clampInt(enrollmentSeq + 1, 1, 9999999, 2),
-    updatedAt: serverTimestamp(),
-  });
-
+  // Step 1: Update student profile fields
   try {
-    await batch.commit();
+    await updateDoc(doc(db, 'students', student.id), {
+      ...cleanStudent,
+      updatedByUid: actorUid,
+      updatedByName: actorName,
+      updatedAt: serverTimestamp(),
+    });
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `enrollments/${enrollmentId}`);
+    handleFirestoreError(error, OperationType.UPDATE, `students/${student.id}`);
+  }
+
+  // Step 2: Create the new cycle enrollment document
+  try {
+    await setDoc(doc(db, 'enrollments', enrollmentId), {
+      institutionId: institution.id,
+      ownerId: actorUid,
+      enrollmentNumber,
+      studentId: student.id,
+      studentPermanentCode: student.permanentCode,
+      academicYearDocId: academicYear.id,
+      year: cleanYear,
+      ...cleanOffering,
+      enrollmentType: cleanType,
+      status: cleanStatus,
+      enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
+      docDni: Boolean(enrollmentInput.docDni),
+      docBirthCert: Boolean(enrollmentInput.docBirthCert),
+      docSchoolCert: Boolean(enrollmentInput.docSchoolCert),
+      docMedical: Boolean(enrollmentInput.docMedical),
+      docCuil: Boolean(enrollmentInput.docCuil),
+      docPhoto: Boolean(enrollmentInput.docPhoto),
+      isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
+      observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
+      studentDni: cleanStudent.dni,
+      studentLastName: cleanStudent.lastName,
+      studentFirstName: cleanStudent.firstName,
+      snapshotAddress: cleanStudent.address,
+      snapshotLocality: cleanStudent.locality,
+      snapshotPhone: cleanStudent.phone,
+      snapshotGuardianName: cleanStudent.guardianName,
+      snapshotGuardianRelation: cleanStudent.guardianRelation,
+      snapshotGuardianDni: cleanStudent.guardianDni,
+      snapshotGuardianPhone: cleanStudent.guardianPhone,
+      createdByUid: actorUid,
+      createdByName: actorName,
+      updatedByUid: actorUid,
+      updatedByName: actorName,
+      lastModificationType: 'Creación' as ModificationType,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `enrollments/${enrollmentId}`);
+  }
+
+  // Step 3: Increment enrollment sequence counter independently (non-blocking)
+  try {
+    await updateDoc(doc(db, 'institutions', institution.id), {
+      nextEnrollmentSeq: clampInt(enrollmentSeq + 1, 1, 9999999, 2),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('No se pudo actualizar el contador de inscripciones de la institución:', error);
   }
 
   await recordAuditLog({
@@ -1520,7 +1630,7 @@ export async function reenrollExistingStudent(params: {
     entityId: enrollmentId,
     entityLabel: `${cleanStudent.lastName}, ${cleanStudent.firstName} (${enrollmentNumber})`,
     summary: `Reinscripción anual en ${cleanOffering.courseName} "${cleanOffering.division}" · Turno ${cleanOffering.shift} (${cleanYear}) · Legajo ${student.permanentCode}.`,
-    actor,
+    actor: { ...actor, uid: actorUid },
   });
 
   return { enrollmentId, enrollmentNumber };
@@ -2217,16 +2327,29 @@ export async function loadSampleMultiYearDemo(params: {
     },
   ];
 
+  const actorUid = auth.currentUser?.uid || actor.uid;
+  const actorName = getActorDisplayName(actor);
+
+  // Commit Phase 1 (academicYears + courseOfferings) before students/enrollments
+  // so Firestore's 20-lookup per-batch limit is never exceeded.
+  try {
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'courseOfferings');
+  }
+
   let stuSeq = institution.nextStudentNumber || 1;
   let enrSeq = institution.nextEnrollmentSeq || 1;
+  const studentsBatch = writeBatch(db);
+  const enrollmentEntries: Array<{ id: string; payload: Record<string, unknown> }> = [];
 
   for (const s of sampleStudents) {
     const stuId = makeDocId('stu');
     const code = formatPermanentCode(stuSeq++);
 
-    batch.set(doc(db, 'students', stuId), {
+    studentsBatch.set(doc(db, 'students', stuId), {
       institutionId: institution.id,
-      ownerId: actor.uid,
+      ownerId: actorUid,
       permanentCode: code,
       dni: s.dni,
       lastName: s.lastName,
@@ -2247,121 +2370,147 @@ export async function loadSampleMultiYearDemo(params: {
       medicalNotes: '',
       originSchool: s.originSchool,
       extendedInfo: s.extendedInfo,
-      createdByUid: actor.uid,
-      createdByName: actor.fullName,
-      updatedByUid: actor.uid,
-      updatedByName: actor.fullName,
+      createdByUid: actorUid,
+      createdByName: actorName,
+      updatedByUid: actorUid,
+      updatedByName: actorName,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
     if (s.firstOff) {
       const enrId1 = buildEnrollmentDocId(stuId, baseYear);
-      batch.set(doc(db, 'enrollments', enrId1), {
+      enrollmentEntries.push({
+        id: enrId1,
+        payload: {
+          institutionId: institution.id,
+          ownerId: actorUid,
+          enrollmentNumber: formatEnrollmentNumber(baseYear, enrSeq++),
+          studentId: stuId,
+          studentPermanentCode: code,
+          academicYearDocId: baseYearDocId,
+          year: baseYear,
+          offeringId: s.firstOff.id,
+          courseOrder: s.firstOff.courseOrder,
+          courseName: s.firstOff.courseName,
+          division: s.firstOff.division,
+          cycle: s.firstOff.cycle,
+          orientation: s.firstOff.orientation,
+          shift: s.firstOff.shift,
+          enrollmentType: 'Ingresante',
+          status: 'Confirmada',
+          enrollmentDate: `${baseYear}-02-18`,
+          docDni: true,
+          docBirthCert: true,
+          docSchoolCert: true,
+          docMedical: true,
+          docCuil: true,
+          docPhoto: true,
+          isRepeater: false,
+          observations: 'Registro histórico de ejemplo.',
+          studentDni: s.dni,
+          studentLastName: s.lastName,
+          studentFirstName: s.firstName,
+          snapshotAddress: s.address,
+          snapshotLocality: s.locality,
+          snapshotPhone: s.phone,
+          snapshotGuardianName: s.guardianName,
+          snapshotGuardianRelation: s.guardianRelation,
+          snapshotGuardianDni: s.guardianDni,
+          snapshotGuardianPhone: s.guardianPhone,
+          createdByUid: actorUid,
+          createdByName: actorName,
+          updatedByUid: actorUid,
+          updatedByName: actorName,
+          lastModificationType: 'Creación' as ModificationType,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+
+    const enrId2 = buildEnrollmentDocId(stuId, nextYear);
+    enrollmentEntries.push({
+      id: enrId2,
+      payload: {
         institutionId: institution.id,
-        ownerId: actor.uid,
-        enrollmentNumber: formatEnrollmentNumber(baseYear, enrSeq++),
+        ownerId: actorUid,
+        enrollmentNumber: formatEnrollmentNumber(nextYear, enrSeq++),
         studentId: stuId,
         studentPermanentCode: code,
-        academicYearDocId: baseYearDocId,
-        year: baseYear,
-        offeringId: s.firstOff.id,
-        courseOrder: s.firstOff.courseOrder,
-        courseName: s.firstOff.courseName,
-        division: s.firstOff.division,
-        cycle: s.firstOff.cycle,
-        orientation: s.firstOff.orientation,
-        shift: s.firstOff.shift,
-        enrollmentType: 'Ingresante',
-        status: 'Confirmada',
-        enrollmentDate: `${baseYear}-02-18`,
+        academicYearDocId: nextYearDocId,
+        year: nextYear,
+        offeringId: s.secondOff.id,
+        courseOrder: s.secondOff.courseOrder,
+        courseName: s.secondOff.courseName,
+        division: s.secondOff.division,
+        cycle: s.secondOff.cycle,
+        orientation: s.secondOff.orientation,
+        shift: s.secondOff.shift,
+        enrollmentType: s.firstOff ? 'Reinscripción' : 'Ingresante',
+        status: s.firstOff ? 'Confirmada' : 'Pendiente',
+        enrollmentDate: `${nextYear}-02-15`,
         docDni: true,
         docBirthCert: true,
-        docSchoolCert: true,
-        docMedical: true,
+        docSchoolCert: Boolean(s.firstOff),
+        docMedical: Boolean(s.firstOff),
         docCuil: true,
-        docPhoto: true,
+        docPhoto: Boolean(s.firstOff),
         isRepeater: false,
-        observations: 'Registro histórico de ejemplo.',
+        observations: s.firstOff
+          ? 'Reinscripción anual con datos actualizados.'
+          : 'Ingresante en nueva división.',
         studentDni: s.dni,
         studentLastName: s.lastName,
         studentFirstName: s.firstName,
-        snapshotAddress: s.address,
+        snapshotAddress: s.secondAddress,
         snapshotLocality: s.locality,
         snapshotPhone: s.phone,
         snapshotGuardianName: s.guardianName,
         snapshotGuardianRelation: s.guardianRelation,
         snapshotGuardianDni: s.guardianDni,
         snapshotGuardianPhone: s.guardianPhone,
-        createdByUid: actor.uid,
-        createdByName: actor.fullName,
-        updatedByUid: actor.uid,
-        updatedByName: actor.fullName,
+        createdByUid: actorUid,
+        createdByName: actorName,
+        updatedByUid: actorUid,
+        updatedByName: actorName,
         lastModificationType: 'Creación' as ModificationType,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
-    }
-
-    const enrId2 = buildEnrollmentDocId(stuId, nextYear);
-    batch.set(doc(db, 'enrollments', enrId2), {
-      institutionId: institution.id,
-      ownerId: actor.uid,
-      enrollmentNumber: formatEnrollmentNumber(nextYear, enrSeq++),
-      studentId: stuId,
-      studentPermanentCode: code,
-      academicYearDocId: nextYearDocId,
-      year: nextYear,
-      offeringId: s.secondOff.id,
-      courseOrder: s.secondOff.courseOrder,
-      courseName: s.secondOff.courseName,
-      division: s.secondOff.division,
-      cycle: s.secondOff.cycle,
-      orientation: s.secondOff.orientation,
-      shift: s.secondOff.shift,
-      enrollmentType: s.firstOff ? 'Reinscripción' : 'Ingresante',
-      status: s.firstOff ? 'Confirmada' : 'Pendiente',
-      enrollmentDate: `${nextYear}-02-15`,
-      docDni: true,
-      docBirthCert: true,
-      docSchoolCert: Boolean(s.firstOff),
-      docMedical: Boolean(s.firstOff),
-      docCuil: true,
-      docPhoto: Boolean(s.firstOff),
-      isRepeater: false,
-      observations: s.firstOff
-        ? 'Reinscripción anual con datos actualizados.'
-        : 'Ingresante en nueva división.',
-      studentDni: s.dni,
-      studentLastName: s.lastName,
-      studentFirstName: s.firstName,
-      snapshotAddress: s.secondAddress,
-      snapshotLocality: s.locality,
-      snapshotPhone: s.phone,
-      snapshotGuardianName: s.guardianName,
-      snapshotGuardianRelation: s.guardianRelation,
-      snapshotGuardianDni: s.guardianDni,
-      snapshotGuardianPhone: s.guardianPhone,
-      createdByUid: actor.uid,
-      createdByName: actor.fullName,
-      updatedByUid: actor.uid,
-      updatedByName: actor.fullName,
-      lastModificationType: 'Creación' as ModificationType,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      },
     });
   }
 
-  batch.update(doc(db, 'institutions', institution.id), {
-    nextStudentNumber: stuSeq,
-    nextEnrollmentSeq: enrSeq,
-    updatedAt: serverTimestamp(),
-  });
-
+  // Commit Phase 2: students
   try {
-    await batch.commit();
+    await studentsBatch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'enrollments');
+    handleFirestoreError(error, OperationType.WRITE, 'students');
+  }
+
+  // Commit Phase 3: enrollments in small batches (<= 3 per batch, well under 20-lookup ceiling)
+  for (let i = 0; i < enrollmentEntries.length; i += 3) {
+    const chunk = enrollmentEntries.slice(i, i + 3);
+    const enrBatch = writeBatch(db);
+    for (const item of chunk) {
+      enrBatch.set(doc(db, 'enrollments', item.id), item.payload);
+    }
+    try {
+      await enrBatch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `enrollments/${chunk[0].id}`);
+    }
+  }
+
+  // Commit Phase 4: update institutional counters
+  try {
+    await updateDoc(doc(db, 'institutions', institution.id), {
+      nextStudentNumber: clampInt(stuSeq, 1, 9999999, 2),
+      nextEnrollmentSeq: clampInt(enrSeq, 1, 9999999, 2),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.warn('No se pudieron actualizar los contadores tras la carga de ejemplo:', error);
   }
 
   await recordAuditLog({
@@ -2371,6 +2520,6 @@ export async function loadSampleMultiYearDemo(params: {
     entityId: `${baseYear}_${nextYear}`,
     entityLabel: `Datos de ejemplo ${baseYear}–${nextYear}`,
     summary: `Carga de 3 legajos y 5 inscripciones multianuales de demostración para ${institution.officialName}.`,
-    actor,
+    actor: { ...actor, uid: actorUid },
   });
 }

@@ -1,4 +1,5 @@
 import type { Timestamp } from 'firebase/firestore';
+import type { RecordSyncStatus } from './offline';
 
 export type YearStatus = 'planificacion' | 'abierto' | 'cerrado';
 export type SchoolShift = string;
@@ -333,6 +334,10 @@ export interface Student {
   updatedByName?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+  // Local-only offline synchronization metadata (NEVER written to Firestore)
+  syncStatus?: RecordSyncStatus;
+  syncError?: string;
+  pendingOperationId?: string;
 }
 
 export interface Enrollment {
@@ -380,6 +385,10 @@ export interface Enrollment {
   lastModificationType?: ModificationType;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
+  // Local-only offline synchronization metadata (NEVER written to Firestore)
+  syncStatus?: RecordSyncStatus;
+  syncError?: string;
+  pendingOperationId?: string;
 }
 
 export interface AuditLogEntry {
@@ -409,6 +418,9 @@ export type StudentFormInput = Omit<
   | 'updatedByName'
   | 'createdAt'
   | 'updatedAt'
+  | 'syncStatus'
+  | 'syncError'
+  | 'pendingOperationId'
 > & {
   extendedInfo: StudentExtendedInfo;
 };

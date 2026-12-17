@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { exportEnrollmentsToExcel } from '../lib/excelExport';
 import { downloadBulkFichasZip } from '../lib/pdfFichaGenerator';
+import { SyncStatusBadge } from './SyncStatusBadge';
 import {
   collectDistinctShifts,
   formatShiftLabel,
@@ -49,6 +50,7 @@ interface EnrollmentsViewProps {
     entityLabel: string;
     summary: string;
   }) => Promise<void>;
+  onOpenSyncPanel?: () => void;
 }
 
 function statusTextStyle(status: EnrollmentStatus): string {
@@ -80,6 +82,7 @@ export function EnrollmentsView({
   onDeleteEnrollment,
   onPreviewFichaPdf,
   onLogDocumentActivity,
+  onOpenSyncPanel,
 }: EnrollmentsViewProps) {
   const levelMeta =
     LEVEL_METADATA[institution.educationLevel] || LEVEL_METADATA['Educación Secundaria'];
@@ -605,6 +608,15 @@ export function EnrollmentsView({
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[190px]">
                           Carga: {enr.createdByName || 'Secretaría'}
                         </div>
+                        {enr.syncStatus && enr.syncStatus !== 'synced' && (
+                          <div className="mt-1">
+                            <SyncStatusBadge
+                              status={enr.syncStatus}
+                              errorMessage={enr.syncError}
+                              onClick={onOpenSyncPanel}
+                            />
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {countDocs(enr)}/6

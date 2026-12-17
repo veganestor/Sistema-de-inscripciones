@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertTriangle,
   BarChart3,
   BookOpen,
   Building2,
   Calendar,
   ClipboardList,
+  CloudOff,
   Compass,
   FileSpreadsheet,
   FileText,
@@ -15,17 +17,21 @@ import {
   LogOut,
   Menu,
   Moon,
+  RefreshCw,
   Settings,
   ShieldCheck,
   Sun,
   UserPlus,
   Users,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { AuditLogView } from './components/AuditLogView';
 import { AuthGate } from './components/AuthGate';
 import { BulkPdfView } from './components/BulkPdfView';
 import { ComparisonView } from './components/ComparisonView';
+import { ConflictResolutionModal } from './components/ConflictResolutionModal';
 import { DashboardView } from './components/DashboardView';
 import { EnrollmentModal } from './components/EnrollmentModal';
 import { EnrollmentsView } from './components/EnrollmentsView';
@@ -35,9 +41,11 @@ import { FichaPdfPreviewModal } from './components/FichaPdfPreviewModal';
 import { HelpCenterView } from './components/HelpCenterView';
 import { InstitutionsView } from './components/InstitutionsView';
 import { InteractiveTourOverlay } from './components/InteractiveTourOverlay';
+import { SafeLogoutModal } from './components/SafeLogoutModal';
 import { SettingsView } from './components/SettingsView';
 import { SetupWizard } from './components/SetupWizard';
 import { StudentsView } from './components/StudentsView';
+import { SyncPanelModal } from './components/SyncPanelModal';
 import { UsersView } from './components/UsersView';
 import { VirtualAssistantWidget } from './components/VirtualAssistantWidget';
 import { INTERACTIVE_TOURS } from './data/interactiveTours';
@@ -46,6 +54,10 @@ import {
   canUserAccessHelpItem,
 } from './data/knowledgeBase';
 import { auth, signOutUser } from './lib/firebase';
+import {
+  clearUserLocalDataOnLogout,
+  getUnsyncedQueueCountForUser,
+} from './lib/offlineDb';
 import { formatRoleLabel, INITIAL_BOOTSTRAP_YEAR } from './lib/tucumanTemplates';
 import {
   buildDefaultAssistantConfig,
@@ -54,32 +66,46 @@ import {
   loadUserTutorialProgress,
   saveTutorialProgress,
 } from './services/assistantService';
+import {
+  createStudentAndEnrollmentHybrid,
+  deleteEnrollmentHybrid,
+  discardQueuedOperation,
+  getSyncQueueForInstitution,
+  getSyncSummary,
+  isBrowserOnline,
+  loadInstitutionsHybrid,
+  loadWorkspaceHybrid,
+  readLocalWorkspace,
+  reenrollStudentHybrid,
+  resolveConflictAcceptRemote,
+  resolveConflictKeepLocal,
+  resolveConflictMerged,
+  resolveSessionHybrid,
+  synchronizePendingQueue,
+  syncSingleOperation,
+  updateEnrollmentAndStudentHybrid,
+  updateStudentProfileHybrid,
+} from './services/offlineSyncService';
 import type {
   HelpContentItem,
   InteractiveTourDefinition,
   PlatformAssistantConfig,
   TutorialProgressRecord,
 } from './types/assistant';
+import type { SyncQueueItem, SyncSummary } from './types/offline';
 import {
   copyOfferingsToYear,
   createAcademicYear,
   createCourseOffering,
-  createNewStudentAndEnrollment,
   deleteCourseOffering,
-  deleteEnrollment,
-  loadInstitutionsForUser,
   loadInstitutionWorkspace,
   loadSampleMultiYearDemo,
   logDocumentActivity,
   migrateLegacyLosBulacioIfNeeded,
-  reenrollExistingStudent,
-  resolveAuthenticatedSession,
   transferEnrollmentToInstitution,
   updateAcademicYear,
   updateCourseOffering,
-  updateEnrollmentPlacement,
   updateInstitution,
-  updateStudentProfile,
   type WorkspaceSnapshot,
 } from './services/schoolService';
 import type {
@@ -191,6 +217,26 @@ function WorkspaceShell() {
   const [focusedHelpItemId, setFocusedHelpItemId] = useState<string | null>(null);
   const [activeTour, setActiveTour] = useState<InteractiveTourDefinition | null>(null);
 
+  // Offline Mode & Synchronization Engine state
+  const [isOnline, setIsOnline] = useState<boolean>(isBrowserOnline);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [syncPanelOpen, setSyncPanelOpen] = useState<boolean>(false);
+  const [syncQueueItems, setSyncQueueItems] = useState<SyncQueueItem[]>([]);
+  const [syncSummary, setSyncSummary] = useState<SyncSummary>({
+    isOnline: isBrowserOnline(),
+    isSyncing: false,
+    localRecordsCount: 0,
+    pendingCount: 0,
+    syncedCount: 0,
+    errorCount: 0,
+    permissionDeniedCount: 0,
+    conflictCount: 0,
+    lastSyncAt: null,
+  });
+  const [activeConflictOp, setActiveConflictOp] = useState<SyncQueueItem | null>(null);
+  const [safeLogoutOpen, setSafeLogoutOpen] = useState<boolean>(false);
+  const [unsyncedLogoutCount, setUnsyncedLogoutCount] = useState<number>(0);
+
   if (fatalError) {
     throw fatalError;
   }
@@ -212,6 +258,24 @@ function WorkspaceShell() {
     }, 4000);
   }, []);
 
+  // Listen to browser online/offline connectivity events
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      setSyncSummary((prev) => ({ ...prev, isOnline: true }));
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setSyncSummary((prev) => ({ ...prev, isOnline: false }));
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   // Listen to Firebase Authentication
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
@@ -225,6 +289,10 @@ function WorkspaceShell() {
         setInstitutionsReady(false);
         setActiveInstitutionId('');
         setWorkspace(EMPTY_WORKSPACE);
+        setSyncQueueItems([]);
+        setSyncPanelOpen(false);
+        setActiveConflictOp(null);
+        setSafeLogoutOpen(false);
       }
     });
     return unsub;
@@ -244,9 +312,35 @@ function WorkspaceShell() {
     );
   }, [appUser]);
 
+  const refreshSyncState = useCallback(
+    async (
+      ownerUid: string,
+      institutionId: string,
+      onlineNow: boolean = isOnline,
+      syncingNow: boolean = isSyncing
+    ) => {
+      try {
+        const [queue, summary] = await Promise.all([
+          getSyncQueueForInstitution(ownerUid, institutionId),
+          getSyncSummary({
+            ownerUid,
+            institutionId,
+            isOnline: onlineNow,
+            isSyncing: syncingNow,
+          }),
+        ]);
+        setSyncQueueItems(queue);
+        setSyncSummary(summary);
+      } catch {
+        // Non-blocking IndexedDB telemetry read
+      }
+    },
+    [isOnline, isSyncing]
+  );
+
   const refreshInstitutions = useCallback(
     async (userObj: AppUser, preferredInstId?: string) => {
-      const list = await loadInstitutionsForUser(userObj);
+      const { institutions: list } = await loadInstitutionsHybrid(userObj);
       setInstitutions(list);
       setInstitutionsReady(true);
 
@@ -285,11 +379,20 @@ function WorkspaceShell() {
   );
 
   const refreshWorkspace = useCallback(
-    async (institution: Institution, includeAudit: boolean, syncDefaultYear = false) => {
+    async (
+      ownerUid: string,
+      institution: Institution,
+      includeAudit: boolean,
+      syncDefaultYear = false,
+      localOnly = false
+    ) => {
       setLoadingWorkspace(true);
       try {
-        const snap = await loadInstitutionWorkspace(institution.id, includeAudit);
+        const snap = localOnly
+          ? await readLocalWorkspace(ownerUid, institution.id)
+          : (await loadWorkspaceHybrid(ownerUid, institution.id, includeAudit)).snapshot;
         setWorkspace(snap);
+        await refreshSyncState(ownerUid, institution.id);
 
         if (snap.academicYears.length > 0) {
           if (syncDefaultYear) {
@@ -314,10 +417,48 @@ function WorkspaceShell() {
         setLoadingWorkspace(false);
       }
     },
-    []
+    [refreshSyncState]
   );
 
-  // Resolve RBAC session & load authorized institutions on sign-in
+  // Trigger synchronization of pending local queue (automatic on reconnect or manual)
+  const runSynchronization = useCallback(
+    async (opts?: { includePermissionDenied?: boolean; silentIfEmpty?: boolean }) => {
+      if (!appUser || !activeInstitution || !isBrowserOnline()) return;
+      setIsSyncing(true);
+      setSyncSummary((prev) => ({ ...prev, isSyncing: true }));
+      try {
+        const result = await synchronizePendingQueue({
+          actor: appUser,
+          institutions,
+          includePermissionDenied: Boolean(opts?.includePermissionDenied),
+        });
+
+        await refreshWorkspace(appUser.uid, activeInstitution, canViewAudit, false);
+        await refreshSyncState(appUser.uid, activeInstitution.id, true, false);
+
+        if (result.processed > 0) {
+          const parts: string[] = [];
+          if (result.synced > 0) parts.push(`${result.synced} sincronizado(s)`);
+          if (result.conflicts > 0) parts.push(`${result.conflicts} conflicto(s)`);
+          if (result.permissionDenied > 0) {
+            parts.push(`${result.permissionDenied} rechazado(s) por permisos`);
+          }
+          if (result.errors > 0) parts.push(`${result.errors} con error`);
+          showToast(`Sincronización finalizada: ${parts.join(' · ')}.`);
+        } else if (!opts?.silentIfEmpty) {
+          showToast('Todos los registros ya están sincronizados con Firebase.');
+        }
+      } finally {
+        setIsSyncing(false);
+        if (appUser && activeInstitution) {
+          await refreshSyncState(appUser.uid, activeInstitution.id, isBrowserOnline(), false);
+        }
+      }
+    },
+    [appUser, activeInstitution, institutions, canViewAudit, refreshWorkspace, refreshSyncState, showToast]
+  );
+
+  // Resolve RBAC session & load authorized institutions on sign-in (with offline fallback)
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     let cancelled = false;
@@ -326,7 +467,7 @@ function WorkspaceShell() {
       setResolvingSession(true);
       setAccessStatus(null);
       try {
-        const res = await resolveAuthenticatedSession(firebaseUser);
+        const { resolution: res, fromOfflineCache } = await resolveSessionHybrid(firebaseUser);
         if (cancelled) return;
 
         if (res.status === 'unauthorized' || res.status === 'inactive') {
@@ -339,7 +480,7 @@ function WorkspaceShell() {
 
         setAppUser(res.user);
 
-        if (res.user.role === 'ADMINISTRADOR_GENERAL') {
+        if (res.user.role === 'ADMINISTRADOR_GENERAL' && !fromOfflineCache && isBrowserOnline()) {
           const migrated = await migrateLegacyLosBulacioIfNeeded(res.user);
           if (migrated && !cancelled) {
             showToast(
@@ -350,6 +491,9 @@ function WorkspaceShell() {
 
         if (!cancelled) {
           await refreshInstitutions(res.user);
+          if (fromOfflineCache) {
+            showToast('Modo sin conexión activo: trabajando con datos locales guardados en IndexedDB.');
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -376,8 +520,18 @@ function WorkspaceShell() {
     setPreviewEnrollmentId(null);
     setModalOpen(false);
     setActiveTour(null);
-    void refreshWorkspace(activeInstitution, canViewAudit, true);
+    void refreshWorkspace(appUser.uid, activeInstitution, canViewAudit, true);
   }, [appUser, activeInstitution?.id, canViewAudit, refreshWorkspace]);
+
+  // Automatic synchronization when connectivity returns (and on online session bootstrap)
+  useEffect(() => {
+    if (!isOnline || !appUser || !activeInstitution) return;
+    const timer = window.setTimeout(() => {
+      void runSynchronization({ includePermissionDenied: false, silentIfEmpty: true });
+    }, 600);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOnline, appUser?.uid, activeInstitution?.id]);
 
   // Load Virtual Assistant config, Help Center KB & per-user tutorial progress
   const refreshHelpAndProgress = useCallback(async () => {
@@ -646,10 +800,26 @@ function WorkspaceShell() {
     setSection('students');
   };
 
-  const handleRefreshCurrentWorkspace = async (syncDefaultYear = false) => {
-    if (!activeInstitution) return;
-    await refreshWorkspace(activeInstitution, canViewAudit, syncDefaultYear);
+  const handleRefreshCurrentWorkspace = async (syncDefaultYear = false, localOnly = false) => {
+    if (!appUser || !activeInstitution) return;
+    await refreshWorkspace(appUser.uid, activeInstitution, canViewAudit, syncDefaultYear, localOnly);
   };
+
+  // Safe Logout flow: never discard unsynced records silently!
+  const handleRequestSignOut = useCallback(async () => {
+    if (!appUser) {
+      await signOutUser();
+      return;
+    }
+    const pendingCount = await getUnsyncedQueueCountForUser(appUser.uid);
+    if (pendingCount > 0) {
+      setUnsyncedLogoutCount(pendingCount);
+      setSafeLogoutOpen(true);
+      return;
+    }
+    await clearUserLocalDataOnLogout(appUser.uid, { keepPendingLocked: false });
+    await signOutUser();
+  }, [appUser]);
 
   const themeToggleButton = (
     <button
@@ -884,7 +1054,7 @@ function WorkspaceShell() {
           </div>
           <button
             type="button"
-            onClick={() => void signOutUser()}
+            onClick={() => void handleRequestSignOut()}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
@@ -939,7 +1109,10 @@ function WorkspaceShell() {
               </div>
               <button
                 type="button"
-                onClick={() => void signOutUser()}
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void handleRequestSignOut();
+                }}
                 className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-md"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -1007,6 +1180,62 @@ function WorkspaceShell() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Persistent Connectivity & Sync Status Indicator */}
+            {(() => {
+              const hasAlerts =
+                syncSummary.permissionDeniedCount +
+                  syncSummary.errorCount +
+                  syncSummary.conflictCount >
+                0;
+              const hasPending = syncSummary.pendingCount > 0;
+              const btnTone = !isOnline
+                ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                : hasAlerts
+                  ? 'bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-300 border-red-300 dark:border-red-800'
+                  : hasPending || isSyncing
+                    ? 'bg-sky-50 dark:bg-sky-950/60 text-[#0F3D6E] dark:text-sky-300 border-sky-300 dark:border-sky-800'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800';
+              const totalUnsynced =
+                syncSummary.pendingCount +
+                syncSummary.permissionDeniedCount +
+                syncSummary.errorCount +
+                syncSummary.conflictCount;
+
+              return (
+                <button
+                  type="button"
+                  onClick={() => setSyncPanelOpen(true)}
+                  title="Ver estado de conexión, base local y cola de sincronización"
+                  aria-label="Estado de conexión y sincronización"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold border rounded-md transition-colors whitespace-nowrap shrink-0 ${btnTone}`}
+                >
+                  {isSyncing ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : !isOnline ? (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  ) : hasAlerts ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Wifi className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {isSyncing
+                      ? 'Sincronizando'
+                      : !isOnline
+                        ? 'Sin conexión'
+                        : hasAlerts
+                          ? 'Revisar sync'
+                          : 'Conectado'}
+                  </span>
+                  {totalUnsynced > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-white/80 dark:bg-slate-900/80 font-mono tabular-nums text-[10px]">
+                      {totalUnsynced}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
+
             <button
               type="button"
               onClick={() => handleStartSectionTour(section)}
@@ -1048,6 +1277,53 @@ function WorkspaceShell() {
             )}
           </div>
         </header>
+
+        {/* Explicit Offline Working Banner */}
+        {!isOnline && (
+          <div className="bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200 text-xs px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium">
+              <CloudOff className="w-4 h-4 shrink-0" />
+              <span>
+                Modo sin conexión activo — Los registros nuevos y modificaciones se guardan
+                localmente (IndexedDB) y se sincronizarán automáticamente con Firebase al recuperar
+                Internet.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncPanelOpen(true)}
+              className="text-xs font-semibold underline hover:opacity-80 whitespace-nowrap"
+            >
+              Ver estado ({syncSummary.pendingCount} pendientes)
+            </button>
+          </div>
+        )}
+
+        {/* Explicit Permission-Denied or Conflict Alert Banner (Never Hide Firebase Rejections) */}
+        {isOnline &&
+          (syncSummary.permissionDeniedCount > 0 || syncSummary.conflictCount > 0) && (
+            <div className="bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 text-red-900 dark:text-red-200 text-xs px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-medium">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Atención:{' '}
+                  {syncSummary.permissionDeniedCount > 0 &&
+                    `${syncSummary.permissionDeniedCount} operación(es) rechazada(s) por permisos de Firebase`}
+                  {syncSummary.permissionDeniedCount > 0 && syncSummary.conflictCount > 0 && ' · '}
+                  {syncSummary.conflictCount > 0 &&
+                    `${syncSummary.conflictCount} conflicto(s) de sincronización pendiente(s)`}
+                  . Tus registros locales fueron preservados sin pérdida.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSyncPanelOpen(true)}
+                className="text-xs font-semibold underline hover:opacity-80 whitespace-nowrap"
+              >
+                Abrir panel de sincronización
+              </button>
+            </div>
+          )}
 
         {/* Feedback Toast */}
         {toast && (
@@ -1132,10 +1408,25 @@ function WorkspaceShell() {
                   onViewStudentHistory={handleViewStudentHistory}
                   onPreviewFichaPdf={handlePreviewFichaPdf}
                   onLogDocumentActivity={handleLogDocumentActivity}
+                  onOpenSyncPanel={() => setSyncPanelOpen(true)}
                   onDeleteEnrollment={async (enr) => {
-                    await deleteEnrollment(enr, appUser);
-                    await handleRefreshCurrentWorkspace(false);
-                    showToast('Inscripción eliminada del ciclo lectivo seleccionado.');
+                    const outcome = await deleteEnrollmentHybrid({
+                      institution: activeInstitution,
+                      actor: appUser,
+                      enrollment: enr,
+                    });
+                    await handleRefreshCurrentWorkspace(false, outcome.syncStatus !== 'synced');
+                    if (outcome.syncStatus === 'synced') {
+                      showToast('Inscripción eliminada y sincronizada en la nube.');
+                    } else if (outcome.syncStatus === 'permission_denied') {
+                      showToast(
+                        `Eliminación rechazada por Firebase: ${outcome.errorMessage || 'permisos insuficientes'}.`
+                      );
+                    } else {
+                      showToast(
+                        'Eliminación registrada localmente (pendiente de sincronización al reconectar).'
+                      );
+                    }
                   }}
                 />
               )}
@@ -1154,10 +1445,34 @@ function WorkspaceShell() {
                   onPreviewFichaPdf={handlePreviewFichaPdf}
                   onOpenBulkPdf={() => setSection('pdf')}
                   onLogDocumentActivity={handleLogDocumentActivity}
+                  onOpenSyncPanel={() => setSyncPanelOpen(true)}
                   onUpdateStudentProfile={async (studentId, input) => {
-                    await updateStudentProfile(studentId, activeInstitution.id, input, appUser);
-                    await handleRefreshCurrentWorkspace(false);
-                    showToast('Legajo del alumno actualizado sin alterar años anteriores.');
+                    const targetStu = workspace.students.find((s) => s.id === studentId);
+                    if (!targetStu) return;
+                    const outcome = await updateStudentProfileHybrid({
+                      institution: activeInstitution,
+                      actor: appUser,
+                      student: targetStu,
+                      input,
+                    });
+                    await handleRefreshCurrentWorkspace(false, outcome.syncStatus !== 'synced');
+                    if (outcome.syncStatus === 'synced') {
+                      showToast('Legajo del alumno actualizado y sincronizado en la nube.');
+                    } else if (outcome.syncStatus === 'conflict') {
+                      showToast(
+                        'Conflicto detectado en el legajo: revisá las diferencias en el panel de sincronización.'
+                      );
+                      setSyncPanelOpen(true);
+                    } else if (outcome.syncStatus === 'permission_denied') {
+                      showToast(
+                        `Guardado local, pero rechazado por permisos de Firebase: ${outcome.errorMessage || 'permisos insuficientes'}.`
+                      );
+                      setSyncPanelOpen(true);
+                    } else {
+                      showToast(
+                        'Cambios del legajo guardados localmente (pendiente de sincronización con Firebase).'
+                      );
+                    }
                   }}
                 />
               )}
@@ -1424,7 +1739,7 @@ function WorkspaceShell() {
           studentInput: StudentFormInput;
           enrollmentInput: EnrollmentFormInput;
         }) => {
-          const res = await createNewStudentAndEnrollment({
+          const outcome = await createStudentAndEnrollmentHybrid({
             institution: activeInstitution,
             actor: appUser,
             academicYear,
@@ -1433,11 +1748,30 @@ function WorkspaceShell() {
             enrollmentInput,
           });
           setSelectedYear(academicYear.year);
-          await refreshInstitutions(appUser, activeInstitution.id);
-          await handleRefreshCurrentWorkspace(false);
-          showToast(
-            `Alumno registrado con legajo ${res.permanentCode} · N.º ${res.enrollmentNumber} (${academicYear.year}).`
-          );
+          if (outcome.syncStatus === 'synced') {
+            await refreshInstitutions(appUser, activeInstitution.id);
+            await handleRefreshCurrentWorkspace(false, false);
+            showToast(
+              `Alumno registrado y sincronizado en la nube · Legajo ${outcome.data.permanentCode} · N.º ${outcome.data.enrollmentNumber} (${academicYear.year}).`
+            );
+          } else {
+            await handleRefreshCurrentWorkspace(false, true);
+            if (outcome.syncStatus === 'permission_denied') {
+              showToast(
+                `Guardado localmente (${outcome.data.permanentCode}), pero rechazado por Firebase: ${outcome.errorMessage || 'permisos insuficientes'}.`
+              );
+              setSyncPanelOpen(true);
+            } else if (outcome.syncStatus === 'error') {
+              showToast(
+                `Guardado localmente (${outcome.data.permanentCode}) con error al sincronizar: ${outcome.errorMessage || 'error inesperado'}.`
+              );
+              setSyncPanelOpen(true);
+            } else {
+              showToast(
+                `Guardado localmente sin conexión · Legajo ${outcome.data.permanentCode} · Pendiente de sincronización con Firebase.`
+              );
+            }
+          }
         }}
         onReenrollExisting={async ({
           student,
@@ -1446,7 +1780,7 @@ function WorkspaceShell() {
           offering,
           enrollmentInput,
         }) => {
-          const res = await reenrollExistingStudent({
+          const outcome = await reenrollStudentHybrid({
             institution: activeInstitution,
             actor: appUser,
             student,
@@ -1456,33 +1790,64 @@ function WorkspaceShell() {
             enrollmentInput,
           });
           setSelectedYear(academicYear.year);
-          await refreshInstitutions(appUser, activeInstitution.id);
-          await handleRefreshCurrentWorkspace(false);
-          showToast(
-            `Reinscripción confirmada (${res.enrollmentNumber}) para ${student.lastName}, ${student.firstName} en ${academicYear.year}.`
-          );
+          if (outcome.syncStatus === 'synced') {
+            await refreshInstitutions(appUser, activeInstitution.id);
+            await handleRefreshCurrentWorkspace(false, false);
+            showToast(
+              `Reinscripción sincronizada (${outcome.data.enrollmentNumber}) para ${student.lastName}, ${student.firstName} en ${academicYear.year}.`
+            );
+          } else {
+            await handleRefreshCurrentWorkspace(false, true);
+            if (outcome.syncStatus === 'permission_denied') {
+              showToast(
+                `Reinscripción guardada localmente, pero rechazada por permisos de Firebase: ${outcome.errorMessage || 'permisos insuficientes'}.`
+              );
+              setSyncPanelOpen(true);
+            } else {
+              showToast(
+                `Reinscripción guardada localmente (${outcome.data.enrollmentNumber}) · Pendiente de sincronización.`
+              );
+            }
+          }
         }}
         onUpdateExisting={async ({ existing, offering, studentInput, enrollmentInput }) => {
-          await updateStudentProfile(
-            existing.studentId,
-            existing.institutionId,
-            studentInput,
-            appUser
-          );
-          await updateEnrollmentPlacement({
+          const existingStu = workspace.students.find((s) => s.id === existing.studentId) || null;
+          const outcome = await updateEnrollmentAndStudentHybrid({
             institution: activeInstitution,
-            existing,
-            offering,
-            enrollmentInput,
-            updatedStudentInput: studentInput,
             actor: appUser,
+            existing,
+            existingStudent: existingStu,
+            offering,
+            studentInput,
+            enrollmentInput,
           });
-          await handleRefreshCurrentWorkspace(false);
-          showToast('Datos del alumno e inscripción actualizados con registro de auditoría.');
+          await handleRefreshCurrentWorkspace(false, outcome.syncStatus !== 'synced');
+          if (outcome.syncStatus === 'synced') {
+            showToast('Datos del alumno e inscripción actualizados y sincronizados en Firebase.');
+          } else if (outcome.syncStatus === 'conflict') {
+            showToast(
+              'Conflicto detectado con la versión de la nube. Abrí el panel de sincronización para resolverlo.'
+            );
+            setSyncPanelOpen(true);
+          } else if (outcome.syncStatus === 'permission_denied') {
+            showToast(
+              `Cambio guardado localmente, pero rechazado por permisos de Firebase: ${outcome.errorMessage || 'permisos insuficientes'}.`
+            );
+            setSyncPanelOpen(true);
+          } else {
+            showToast(
+              'Modificación guardada localmente (pendiente de sincronización al recuperar conexión).'
+            );
+          }
         }}
         onTransferInstitution={
           appUser.role === 'ADMINISTRADOR_GENERAL' && institutions.length > 1
             ? async ({ enrollment, targetInstitution, targetYear, targetOffering }) => {
+                if (!isOnline) {
+                  throw new Error(
+                    'El pase entre instituciones requiere conexión a Internet para mantener integridad entre establecimientos.'
+                  );
+                }
                 await transferEnrollmentToInstitution({
                   enrollment,
                   sourceInstitution: activeInstitution,
@@ -1519,6 +1884,99 @@ function WorkspaceShell() {
         }}
       />
 
+      {/* Synchronization & Offline Queue Panel Modal */}
+      <SyncPanelModal
+        open={syncPanelOpen}
+        summary={syncSummary}
+        queueItems={syncQueueItems}
+        institutionName={activeInstitution.officialName}
+        onClose={() => setSyncPanelOpen(false)}
+        onSyncNow={() => runSynchronization({ includePermissionDenied: true, silentIfEmpty: false })}
+        onRetryOperation={async (operationId) => {
+          const res = await syncSingleOperation({
+            operationId,
+            actor: appUser,
+            institutionsById: new Map(institutions.map((i) => [i.id, i])),
+          });
+          await handleRefreshCurrentWorkspace(false, res?.status !== 'synced');
+          if (res?.status === 'synced') {
+            showToast('Operación sincronizada correctamente con Firebase.');
+          } else if (res?.status === 'conflict') {
+            setActiveConflictOp(res);
+          } else if (res?.lastError) {
+            showToast(`No se pudo sincronizar: ${res.lastError}`);
+          }
+        }}
+        onOpenConflict={(op) => setActiveConflictOp(op)}
+        onDiscardOperation={async (operationId) => {
+          await discardQueuedOperation({ operationId, ownerUid: appUser.uid });
+          await handleRefreshCurrentWorkspace(false, !isOnline);
+          showToast('Operación local descartada de la cola de sincronización.');
+        }}
+      />
+
+      {/* Conflict Resolution Modal (Local vs. Cloud) */}
+      <ConflictResolutionModal
+        operation={activeConflictOp}
+        onClose={() => setActiveConflictOp(null)}
+        onKeepLocal={async (operationId) => {
+          const res = await resolveConflictKeepLocal({
+            operationId,
+            actor: appUser,
+            institutions,
+          });
+          await handleRefreshCurrentWorkspace(false, res?.status !== 'synced');
+          if (res?.status === 'synced') {
+            showToast('Conflicto resuelto: versión local aplicada en la nube.');
+          } else if (res?.lastError) {
+            throw new Error(res.lastError);
+          }
+        }}
+        onAcceptRemote={async (operationId) => {
+          await resolveConflictAcceptRemote({ operationId, actor: appUser });
+          await handleRefreshCurrentWorkspace(false, !isOnline);
+          showToast('Conflicto resuelto: se conservó la versión vigente de la nube.');
+        }}
+        onApplyMerge={async (operationId, choices) => {
+          const res = await resolveConflictMerged({
+            operationId,
+            choices,
+            actor: appUser,
+            institutions,
+          });
+          await handleRefreshCurrentWorkspace(false, res?.status !== 'synced');
+          if (res?.status === 'synced') {
+            showToast('Conflicto resuelto: combinación guardada y sincronizada en Firebase.');
+          } else if (res?.lastError) {
+            throw new Error(res.lastError);
+          }
+        }}
+      />
+
+      {/* Safe Logout Modal when unsynced local operations exist */}
+      <SafeLogoutModal
+        open={safeLogoutOpen}
+        unsyncedCount={unsyncedLogoutCount}
+        isOnline={isOnline}
+        userEmail={appUser.email}
+        onCancel={() => setSafeLogoutOpen(false)}
+        onSyncFirst={async () => {
+          setSafeLogoutOpen(false);
+          setSyncPanelOpen(true);
+          await runSynchronization({ includePermissionDenied: true, silentIfEmpty: false });
+        }}
+        onLogoutKeepProtected={async () => {
+          await clearUserLocalDataOnLogout(appUser.uid, { keepPendingLocked: true });
+          setSafeLogoutOpen(false);
+          await signOutUser();
+        }}
+        onLogoutDiscardAll={async () => {
+          await clearUserLocalDataOnLogout(appUser.uid, { keepPendingLocked: false });
+          setSafeLogoutOpen(false);
+          await signOutUser();
+        }}
+      />
+
       {/* New Institution Wizard Modal (General Admin) */}
       {showNewInstWizard && appUser.role === 'ADMINISTRADOR_GENERAL' && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 overflow-y-auto p-4 sm:p-6 flex items-start justify-center">
@@ -1551,7 +2009,15 @@ function WorkspaceShell() {
         selectedYear={selectedYear}
         enabledModules={enabledModules}
         authorizedCustomKnowledge={authorizedHelpItems}
-        hideLauncher={modalOpen || showNewInstWizard || Boolean(activeTour) || Boolean(previewEnrollment)}
+        hideLauncher={
+          modalOpen ||
+          showNewInstWizard ||
+          Boolean(activeTour) ||
+          Boolean(previewEnrollment) ||
+          syncPanelOpen ||
+          Boolean(activeConflictOp) ||
+          safeLogoutOpen
+        }
         pendingPrompt={pendingAssistantPrompt}
         onConsumePendingPrompt={() => setPendingAssistantPrompt(null)}
         onOpenHelpCenter={(tutorialId) => {
