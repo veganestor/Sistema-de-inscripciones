@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx';
 import type { Timestamp } from 'firebase/firestore';
-import { formatRoleLabel } from './tucumanTemplates';
+import { formatRoleLabel, formatShiftLabel } from './tucumanTemplates';
 import type { AuditLogEntry, Enrollment, Institution, Student } from '../types/school';
 
 export type ExportScope =
@@ -66,7 +66,7 @@ function buildEnrollmentRow(e: Enrollment, institution: Institution | null, stud
     'División / Sección': e.division,
     Ciclo: e.cycle,
     'Orientación / Carrera': e.orientation,
-    Turno: e.shift,
+    Turno: formatShiftLabel(e.shift),
     Condición: e.enrollmentType,
     Repitente: e.isRepeater || e.enrollmentType === 'Repitente' ? 'Sí' : 'No',
     Estado: e.status,
@@ -204,6 +204,8 @@ export function exportEnrollmentsToExcel(params: {
     if (a.year !== b.year) return a.year - b.year;
     if (a.courseOrder !== b.courseOrder) return a.courseOrder - b.courseOrder;
     if (a.division !== b.division) return a.division.localeCompare(b.division, 'es');
+    const shiftCmp = formatShiftLabel(a.shift).localeCompare(formatShiftLabel(b.shift), 'es');
+    if (shiftCmp !== 0) return shiftCmp;
     return `${a.studentLastName} ${a.studentFirstName}`.localeCompare(
       `${b.studentLastName} ${b.studentFirstName}`,
       'es'
@@ -277,6 +279,66 @@ export function exportEnrollmentsToExcel(params: {
     const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
     wsSummary['!cols'] = autoFitColumns(summaryRows);
     XLSX.utils.book_append_sheet(wb, wsSummary, 'Resumen por Año');
+  }
+
+  if (sorted.length > 0) {
+    const byYearShift = new Map<
+      string,
+      {
+        year: number;
+        shift: string;
+        total: number;
+        confirmadas: number;
+        pendientes: number;
+        ingresantes: number;
+        reinscripciones: number;
+        bajas: number;
+      }
+    >();
+
+    for (const e of sorted) {
+      const shiftLabel = formatShiftLabel(e.shift);
+      const key = `${e.year}__${shiftLabel}`;
+      const curr = byYearShift.get(key) || {
+        year: e.year,
+        shift: shiftLabel,
+        total: 0,
+        confirmadas: 0,
+        pendientes: 0,
+        ingresantes: 0,
+        reinscripciones: 0,
+        bajas: 0,
+      };
+      curr.total += 1;
+      if (e.status === 'Confirmada') curr.confirmadas += 1;
+      if (e.status === 'Pendiente') curr.pendientes += 1;
+      if (e.status === 'Baja') curr.bajas += 1;
+      if (e.enrollmentType === 'Ingresante') curr.ingresantes += 1;
+      if (e.enrollmentType === 'Reinscripción') curr.reinscripciones += 1;
+      byYearShift.set(key, curr);
+    }
+
+    const shiftSummaryRows = Array.from(byYearShift.values())
+      .sort((a, b) =>
+        a.year !== b.year ? a.year - b.year : a.shift.localeCompare(b.shift, 'es')
+      )
+      .map((stats) => ({
+        Institución: institution?.officialName || 'Institución Educativa',
+        CUE: institution?.cue || '',
+        'Nivel Educativo': institution?.educationLevel || '',
+        Año: stats.year,
+        Turno: stats.shift,
+        'Total Inscriptos': stats.total,
+        Confirmadas: stats.confirmadas,
+        Pendientes: stats.pendientes,
+        Ingresantes: stats.ingresantes,
+        Reinscripciones: stats.reinscripciones,
+        Bajas: stats.bajas,
+      }));
+
+    const wsShiftSummary = XLSX.utils.json_to_sheet(shiftSummaryRows);
+    wsShiftSummary['!cols'] = autoFitColumns(shiftSummaryRows);
+    XLSX.utils.book_append_sheet(wb, wsShiftSummary, 'Resumen por Turno');
   }
 
   // Mandatory TRAZABILIDAD worksheet

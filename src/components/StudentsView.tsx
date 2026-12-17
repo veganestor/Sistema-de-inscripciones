@@ -11,7 +11,13 @@ import {
   X,
 } from 'lucide-react';
 import { exportStudentHistoryToExcel } from '../lib/excelExport';
-import { buildDefaultTemplateConfig } from '../lib/tucumanTemplates';
+import {
+  buildDefaultTemplateConfig,
+  collectDistinctShifts,
+  formatShiftLabel,
+  UNSPECIFIED_SHIFT_FILTER_VALUE,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import {
   createEmptyExtendedInfo,
   FIELD_LIMITS,
@@ -74,9 +80,15 @@ export function StudentsView({
   );
 
   const [searchTerm, setSearchTerm] = useState('');
+  const [shiftFilter, setShiftFilter] = useState('all');
   const [editingProfile, setEditingProfile] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileForm, setProfileForm] = useState<StudentFormInput | null>(null);
+
+  const shiftFilterData = useMemo(
+    () => collectDistinctShifts(institution, enrollments),
+    [institution, enrollments]
+  );
 
   const enrollmentsByStudent = useMemo(() => {
     const map = new Map<string, Enrollment[]>();
@@ -94,12 +106,20 @@ export function StudentsView({
   const filteredStudents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return students.filter((s) => {
+      if (shiftFilter !== 'all') {
+        const hist = enrollmentsByStudent.get(s.id) || [];
+        const matchesShift =
+          shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE
+            ? hist.some((e) => (e.shift ?? '').trim() === '')
+            : hist.some((e) => (e.shift ?? '').trim().toLowerCase() === shiftFilter.toLowerCase());
+        if (!matchesShift) return false;
+      }
       if (!q) return true;
       const hay =
         `${s.permanentCode} ${s.dni} ${s.lastName} ${s.firstName} ${s.guardianName} ${s.locality}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [students, searchTerm]);
+  }, [students, searchTerm, shiftFilter, enrollmentsByStudent]);
 
   const activeStudent = useMemo(
     () => students.find((s) => s.id === focusedStudentId) || filteredStudents[0] || null,
@@ -224,7 +244,7 @@ export function StudentsView({
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           {/* Left Column: Searchable Permanent Student Directory */}
           <div className="xl:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-            <div data-tour="students-search" className="p-3.5 border-b border-slate-200 dark:border-slate-800">
+            <div data-tour="students-search" className="p-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -235,8 +255,28 @@ export function StudentsView({
                   className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0F3D6E]"
                 />
               </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-2 font-mono tabular-nums">
-                {filteredStudents.length} de {students.length} legajos en padrón
+              <div className="flex items-center justify-between gap-2">
+                <select
+                  value={shiftFilter}
+                  onChange={(e) => setShiftFilter(e.target.value)}
+                  aria-label="Filtrar legajos por turno"
+                  className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md"
+                >
+                  <option value="all">Turno: Todos</option>
+                  {shiftFilterData.options.map((shiftName) => (
+                    <option key={shiftName} value={shiftName}>
+                      Turno {shiftName}
+                    </option>
+                  ))}
+                  {shiftFilterData.hasUnspecified && (
+                    <option value={UNSPECIFIED_SHIFT_FILTER_VALUE}>
+                      {UNSPECIFIED_SHIFT_LABEL}
+                    </option>
+                  )}
+                </select>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {filteredStudents.length} de {students.length} legajos
+                </div>
               </div>
             </div>
 
@@ -270,7 +310,7 @@ export function StudentsView({
                       </div>
                       <div className="text-xs text-slate-600 dark:text-slate-400 mt-1 truncate">
                         {latest
-                          ? `Último: ${latest.year} — ${latest.courseName} ${latest.division}`
+                          ? `Último: ${latest.year} — ${latest.courseName} "${latest.division}" · Turno ${formatShiftLabel(latest.shift)}`
                           : 'Sin inscripciones registradas'}
                       </div>
                     </button>
@@ -902,10 +942,13 @@ export function StudentsView({
                                 {item.year}
                               </span>
                               <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                {item.courseName} {item.division}
+                                {item.courseName} "{item.division}"
+                              </span>
+                              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                                Turno: {formatShiftLabel(item.shift)}
                               </span>
                               <span className="text-xs text-slate-500 dark:text-slate-400">
-                                {item.orientation} · Turno {item.shift}
+                                · {item.orientation}
                               </span>
                             </div>
 

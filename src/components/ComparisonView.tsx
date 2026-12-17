@@ -13,7 +13,13 @@ import {
 } from 'recharts';
 import { Download } from 'lucide-react';
 import { exportEnrollmentsToExcel } from '../lib/excelExport';
-import { LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  collectDistinctShifts,
+  formatShiftLabel,
+  LEVEL_METADATA,
+  UNSPECIFIED_SHIFT_FILTER_VALUE,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import type {
   AcademicYear,
   AuditLogEntry,
@@ -61,6 +67,30 @@ export function ComparisonView({
   const [selectedYears, setSelectedYears] = useState<number[]>(() =>
     sortedYears.map((y) => y.year)
   );
+  const [shiftFilter, setShiftFilter] = useState<string>('all');
+
+  const shiftFilterData = useMemo(
+    () => collectDistinctShifts(institution, enrollments),
+    [institution, enrollments]
+  );
+
+  const matchesShiftFilter = (rawShift?: string | null) => {
+    if (shiftFilter === 'all') return true;
+    if (shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE) {
+      return !rawShift || !rawShift.trim();
+    }
+    return (rawShift || '').trim().toLowerCase() === shiftFilter.toLowerCase();
+  };
+
+  const scopedEnrollments = useMemo(
+    () => enrollments.filter((e) => matchesShiftFilter(e.shift)),
+    [enrollments, shiftFilter]
+  );
+
+  const scopedOfferings = useMemo(
+    () => offerings.filter((o) => matchesShiftFilter(o.shift)),
+    [offerings, shiftFilter]
+  );
 
   const activeYears = useMemo(() => {
     const valid = selectedYears.filter((y) => sortedYears.some((sy) => sy.year === y));
@@ -81,21 +111,21 @@ export function ComparisonView({
   // Dynamically discover cycles present in the institution's offerings or enrollments
   const dynamicCycles = useMemo(() => {
     const set = new Set<string>();
-    for (const o of offerings) {
+    for (const o of scopedOfferings) {
       if (activeYears.includes(o.year) && o.cycle) set.add(o.cycle);
     }
-    for (const e of enrollments) {
+    for (const e of scopedEnrollments) {
       if (activeYears.includes(e.year) && e.cycle) set.add(e.cycle);
     }
     const list = Array.from(set);
     if (list.length === 0) return levelMeta.cycleOptions.slice(0, 2);
     return list.slice(0, 4);
-  }, [offerings, enrollments, activeYears, levelMeta.cycleOptions]);
+  }, [scopedOfferings, scopedEnrollments, activeYears, levelMeta.cycleOptions]);
 
   const yearSummaryTable = useMemo(() => {
     return activeYears.map((year, idx) => {
-      const list = enrollments.filter((e) => e.year === year);
-      const yearOffs = offerings.filter((o) => o.year === year && o.active);
+      const list = scopedEnrollments.filter((e) => e.year === year);
+      const yearOffs = scopedOfferings.filter((o) => o.year === year && o.active);
       const total = list.length;
       const confirmed = list.filter((e) => e.status === 'Confirmada').length;
       const pending = list.filter((e) => e.status === 'Pendiente').length;
@@ -110,7 +140,7 @@ export function ComparisonView({
 
       const prevYear = idx > 0 ? activeYears[idx - 1] : null;
       const prevCount =
-        prevYear !== null ? enrollments.filter((e) => e.year === prevYear).length : null;
+        prevYear !== null ? scopedEnrollments.filter((e) => e.year === prevYear).length : null;
       const delta = prevCount !== null ? total - prevCount : null;
       const deltaPct =
         prevCount !== null && prevCount > 0
@@ -131,17 +161,17 @@ export function ComparisonView({
         deltaPct,
       };
     });
-  }, [activeYears, enrollments, offerings, dynamicCycles]);
+  }, [activeYears, scopedEnrollments, scopedOfferings, dynamicCycles]);
 
   // Dynamically discover courses/salas/grados instead of hardcoding 1..6 Año
   const byCourseComparison = useMemo(() => {
     const courseNamesByOrder = new Map<number, string>();
-    for (const o of offerings) {
+    for (const o of scopedOfferings) {
       if (activeYears.includes(o.year) && !courseNamesByOrder.has(o.courseOrder)) {
         courseNamesByOrder.set(o.courseOrder, o.courseName);
       }
     }
-    for (const e of enrollments) {
+    for (const e of scopedEnrollments) {
       if (activeYears.includes(e.year) && !courseNamesByOrder.has(e.courseOrder)) {
         courseNamesByOrder.set(e.courseOrder, e.courseName);
       }
@@ -154,18 +184,36 @@ export function ComparisonView({
         curso: name,
       };
       for (const yr of activeYears) {
-        row[String(yr)] = enrollments.filter(
+        row[String(yr)] = scopedEnrollments.filter(
           (e) => e.year === yr && e.courseOrder === order
         ).length;
       }
       return row;
     });
-  }, [activeYears, offerings, enrollments]);
+  }, [activeYears, scopedOfferings, scopedEnrollments]);
+
+  const byShiftComparison = useMemo(() => {
+    const labels: string[] = [...shiftFilterData.options];
+    if (shiftFilterData.hasUnspecified) labels.push(UNSPECIFIED_SHIFT_LABEL);
+
+    return labels
+      .map((shiftLabel) => {
+        const perYear = activeYears.map((yr) => ({
+          year: yr,
+          count: enrollments.filter(
+            (e) => e.year === yr && formatShiftLabel(e.shift) === shiftLabel
+          ).length,
+        }));
+        const total = perYear.reduce((acc, cell) => acc + cell.count, 0);
+        return { shiftLabel, perYear, total };
+      })
+      .filter((row) => row.total > 0 || shiftFilterData.options.includes(row.shiftLabel));
+  }, [activeYears, enrollments, shiftFilterData]);
 
   const byOrientationComparison = useMemo(() => {
     const orientations = Array.from(
       new Set(
-        enrollments
+        scopedEnrollments
           .filter((e) => activeYears.includes(e.year))
           .map((e) => e.orientation)
       )
@@ -174,27 +222,37 @@ export function ComparisonView({
     return orientations.map((orientation) => {
       const perYear = activeYears.map((yr) => ({
         year: yr,
-        count: enrollments.filter((e) => e.year === yr && e.orientation === orientation).length,
+        count: scopedEnrollments.filter(
+          (e) => e.year === yr && e.orientation === orientation
+        ).length,
       }));
       return { orientation, perYear };
     });
-  }, [activeYears, enrollments]);
+  }, [activeYears, scopedEnrollments]);
 
   const handleExportComparison = () => {
     const studentsById = new Map(students.map((s) => [s.id, s]));
-    const filtered = enrollments.filter((e) => activeYears.includes(e.year));
+    const filtered = scopedEnrollments.filter((e) => activeYears.includes(e.year));
+    const shiftSuffix =
+      shiftFilter === 'all'
+        ? ''
+        : `_Turno_${shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE ? 'Sin_Especificar' : shiftFilter}`;
     const fileName = exportEnrollmentsToExcel({
       enrollments: filtered,
       studentsById,
       institution,
       auditLogs,
-      fileNameBase: `Comparativa_${activeYears.join('_')}`,
+      fileNameBase: `Comparativa_${activeYears.join('_')}${shiftSuffix}`,
       includeYearSummarySheet: true,
     });
     void onLogDocumentActivity({
       actionType: 'EXPORTACION_EXCEL',
       entityLabel: fileName,
-      summary: `Exportación comparativa multianual (${activeYears.join(', ')}) con ${filtered.length} inscripciones.`,
+      summary: `Exportación comparativa multianual (${activeYears.join(', ')}${
+        shiftFilter === 'all'
+          ? ''
+          : ` — Turno ${shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE ? UNSPECIFIED_SHIFT_LABEL : shiftFilter}`
+      }) con ${filtered.length} inscripciones.`,
     });
   };
 
@@ -222,11 +280,11 @@ export function ComparisonView({
         )}
       </div>
 
-      {/* Year Filter Selection */}
+      {/* Year & Shift Filter Selection */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
-            Años incluidos en la comparativa:
+            Años incluidos:
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             {sortedYears.map((ay) => {
@@ -247,14 +305,41 @@ export function ComparisonView({
               );
             })}
           </div>
+          <button
+            type="button"
+            onClick={() => setSelectedYears(sortedYears.map((y) => y.year))}
+            className="text-xs font-medium text-[#0F3D6E] dark:text-sky-400 hover:underline whitespace-nowrap shrink-0 ml-1"
+          >
+            Todos
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => setSelectedYears(sortedYears.map((y) => y.year))}
-          className="text-xs font-medium text-[#0F3D6E] dark:text-sky-400 hover:underline whitespace-nowrap shrink-0"
-        >
-          Seleccionar todos
-        </button>
+
+        <div className="flex items-center gap-2">
+          <label
+            htmlFor="comparison-shift-filter"
+            className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+          >
+            Turno:
+          </label>
+          <select
+            id="comparison-shift-filter"
+            value={shiftFilter}
+            onChange={(e) => setShiftFilter(e.target.value)}
+            className="px-3 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0F3D6E]"
+          >
+            <option value="all">Todos los turnos</option>
+            {shiftFilterData.options.map((sh) => (
+              <option key={sh} value={sh}>
+                Turno {sh}
+              </option>
+            ))}
+            {shiftFilterData.hasUnspecified && (
+              <option value={UNSPECIFIED_SHIFT_FILTER_VALUE}>
+                {UNSPECIFIED_SHIFT_LABEL}
+              </option>
+            )}
+          </select>
+        </div>
       </div>
 
       {/* Inter-annual Summary Table */}
@@ -465,6 +550,72 @@ export function ComparisonView({
           </div>
         </div>
       </div>
+
+      {byShiftComparison.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Comparativa por turno
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Distribución independiente de inscripciones por turno a través de los ciclos lectivos
+              </p>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/60 text-xs font-medium text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 px-4">Turno</th>
+                  {activeYears.map((yr) => (
+                    <th key={yr} className="py-2.5 px-4 text-right font-mono tabular-nums">
+                      {yr}
+                    </th>
+                  ))}
+                  <th className="py-2.5 px-4 text-right font-mono tabular-nums">Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+                {byShiftComparison.map((row) => {
+                  const isHighlighted =
+                    shiftFilter !== 'all' &&
+                    ((shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE &&
+                      row.shiftLabel === UNSPECIFIED_SHIFT_LABEL) ||
+                      row.shiftLabel.toLowerCase() === shiftFilter.toLowerCase());
+                  return (
+                    <tr
+                      key={row.shiftLabel}
+                      className={
+                        isHighlighted
+                          ? 'bg-[#EEF4FA]/70 dark:bg-sky-950/30'
+                          : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                      }
+                    >
+                      <td className="py-2.5 px-4 font-medium text-slate-800 dark:text-slate-200">
+                        {row.shiftLabel === UNSPECIFIED_SHIFT_LABEL
+                          ? row.shiftLabel
+                          : `Turno ${row.shiftLabel}`}
+                      </td>
+                      {row.perYear.map((cell) => (
+                        <td
+                          key={cell.year}
+                          className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300"
+                        >
+                          {cell.count}
+                        </td>
+                      ))}
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                        {row.total}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {byOrientationComparison.length > 0 && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">

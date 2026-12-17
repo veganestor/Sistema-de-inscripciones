@@ -21,7 +21,8 @@ service cloud.firestore {
 
     function isBootstrapGeneralAdmin() {
       return isVerifiedUser() &&
-        request.auth.token.email == 'escuelasecundarialosbulacio@gmail.com';
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'escuelasecundarialosbulacio@gmail.com';
     }
 
     function hasCallerProfile() {
@@ -33,35 +34,58 @@ service cloud.firestore {
     }
 
     function isActiveAccount() {
-      return isVerifiedUser() && hasCallerProfile() && callerProfile().status == 'active';
+      return isVerifiedUser() &&
+        hasCallerProfile() &&
+        callerProfile().status == 'active';
     }
 
     function isGeneralAdmin() {
-      return isBootstrapGeneralAdmin() ||
-        (isActiveAccount() && callerProfile().role == 'ADMINISTRADOR_GENERAL');
+      return isBootstrapGeneralAdmin() || (
+        isVerifiedUser() &&
+        hasCallerProfile() &&
+        callerProfile().status == 'active' &&
+        callerProfile().role == 'ADMINISTRADOR_GENERAL'
+      );
     }
 
     function isMemberOfInstitution(instId) {
-      return isGeneralAdmin() ||
-        (isActiveAccount() && callerProfile().institutionId == instId);
+      return isGeneralAdmin() || (
+        isVerifiedUser() &&
+        hasCallerProfile() &&
+        callerProfile().status == 'active' &&
+        callerProfile().institutionId == instId
+      );
     }
 
     function isInstitutionAdmin(instId) {
-      return isGeneralAdmin() ||
-        (isActiveAccount() &&
-          callerProfile().institutionId == instId &&
-          callerProfile().role == 'ADMINISTRADOR_INSTITUCIONAL');
+      return isGeneralAdmin() || (
+        isVerifiedUser() &&
+        hasCallerProfile() &&
+        callerProfile().status == 'active' &&
+        callerProfile().institutionId == instId &&
+        callerProfile().role == 'ADMINISTRADOR_INSTITUCIONAL'
+      );
     }
 
     function hasInstitutionPerm(instId, permKey) {
-      return isGeneralAdmin() ||
-        (isActiveAccount() &&
-          callerProfile().institutionId == instId &&
-          callerProfile().permissions[permKey] == true);
+      return isGeneralAdmin() || (
+        isVerifiedUser() &&
+        hasCallerProfile() &&
+        callerHasInstitutionPerm(callerProfile(), instId, permKey)
+      );
+    }
+
+    function callerHasInstitutionPerm(profile, instId, permKey) {
+      return profile.status == 'active' &&
+        profile.institutionId == instId && (
+          profile.role == 'ADMINISTRADOR_GENERAL' ||
+          (permKey != 'canManageInstitutions' && profile.role == 'ADMINISTRADOR_INSTITUCIONAL') ||
+          (profile.permissions is map && permKey in profile.permissions && profile.permissions[permKey] == true)
+        );
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function inviteIdForEmail(email) {
@@ -107,9 +131,17 @@ service cloud.firestore {
     }
 
     function isValidShift(shift) {
-      return shift is string && shift in [
-        'Mañana', 'Tarde', 'Vespertino', 'Noche', 'Jornada Completa'
-      ];
+      return shift is string && shift.size() >= 1 && shift.size() <= 50;
+    }
+
+    function isValidShiftsConfig(sc) {
+      return sc is list && sc.size() >= 1 && sc.size() <= 12 &&
+        sc[0] is map &&
+        sc[0].keys().hasAll(['id', 'name', 'active']) &&
+        sc[0].keys().hasOnly(['id', 'name', 'active']) &&
+        sc[0].id is string && sc[0].id.size() >= 1 && sc[0].id.size() <= 40 &&
+        sc[0].name is string && sc[0].name.size() >= 1 && sc[0].name.size() <= 50 &&
+        sc[0].active is bool;
     }
 
     // =========================================================================
@@ -176,7 +208,7 @@ service cloud.firestore {
           'officialName', 'shortName', 'educationLevel', 'modality', 'province', 'department',
           'locality', 'address', 'cue', 'phone', 'email', 'directorName', 'viceDirectorName',
           'logoDataUrl', 'currentYear', 'nextStudentNumber', 'nextEnrollmentSeq', 'extraNotes',
-          'active', 'templateConfig', 'createdByUid', 'createdAt', 'updatedAt'
+          'active', 'templateConfig', 'shiftsConfig', 'createdByUid', 'createdAt', 'updatedAt'
         ]) &&
         data.officialName is string && data.officialName.size() >= 2 && data.officialName.size() <= 160 &&
         data.shortName is string && data.shortName.size() <= 40 &&
@@ -192,13 +224,16 @@ service cloud.firestore {
         data.directorName is string && data.directorName.size() <= 120 &&
         data.viceDirectorName is string && data.viceDirectorName.size() <= 120 &&
         data.logoDataUrl is string && data.logoDataUrl.size() <= 220000 &&
-        (data.logoDataUrl == '' || data.logoDataUrl.matches('^data:image/(png|jpeg);base64,[A-Za-z0-9+/=]+$')) &&
+        (data.logoDataUrl == '' ||
+          (data.logoDataUrl.size() > 22 && data.logoDataUrl[0:22] == 'data:image/png;base64,') ||
+          (data.logoDataUrl.size() > 23 && data.logoDataUrl[0:23] == 'data:image/jpeg;base64,')) &&
         isValidYear(data.currentYear) &&
         data.nextStudentNumber is int && data.nextStudentNumber >= 1 && data.nextStudentNumber <= 9999999 &&
         data.nextEnrollmentSeq is int && data.nextEnrollmentSeq >= 1 && data.nextEnrollmentSeq <= 9999999 &&
         data.extraNotes is string && data.extraNotes.size() <= 500 &&
         data.active is bool &&
         isValidTemplateConfig(data.templateConfig) &&
+        (!('shiftsConfig' in data) || isValidShiftsConfig(data.shiftsConfig)) &&
         isValidId(data.createdByUid) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -336,7 +371,7 @@ service cloud.firestore {
         data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 80 &&
         data.division is string && data.division.size() >= 1 && data.division.size() <= 30 &&
         data.cycle is string && data.cycle.size() >= 1 && data.cycle.size() <= 80 &&
-        data.orientation is string && data.orientation.size() >= 1 && data.orientation.size() <= 140 &&
+        data.orientation is string && data.orientation.size() <= 140 &&
         isValidShift(data.shift) &&
         data.capacity is int && data.capacity >= 1 && data.capacity <= 300 &&
         data.active is bool &&
@@ -362,8 +397,8 @@ service cloud.firestore {
         ]) &&
         isValidId(data.institutionId) &&
         isValidId(data.ownerId) &&
-        data.permanentCode is string && data.permanentCode.size() >= 3 && data.permanentCode.size() <= 32 && data.permanentCode.matches('^[A-Z0-9\\-]+$') &&
-        data.dni is string && data.dni.size() >= 5 && data.dni.size() <= 20 && data.dni.matches('^[0-9A-Za-z.\\-]+$') &&
+        data.permanentCode is string && data.permanentCode.size() >= 3 && data.permanentCode.size() <= 32 && data.permanentCode.matches('^[A-Z0-9-]+$') &&
+        data.dni is string && data.dni.size() >= 5 && data.dni.size() <= 20 && data.dni.matches('^[0-9A-Za-z.-]+$') &&
         data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 100 &&
         data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 100 &&
         data.birthDate is string && data.birthDate.size() <= 20 &&
@@ -419,7 +454,7 @@ service cloud.firestore {
         isValidId(data.ownerId) &&
         (!('enrollmentNumber' in data) || (data.enrollmentNumber is string && data.enrollmentNumber.size() <= 40)) &&
         isValidId(data.studentId) &&
-        data.studentPermanentCode is string && data.studentPermanentCode.size() >= 3 && data.studentPermanentCode.size() <= 32 && data.studentPermanentCode.matches('^[A-Z0-9\\-]+$') &&
+        data.studentPermanentCode is string && data.studentPermanentCode.size() >= 3 && data.studentPermanentCode.size() <= 32 && data.studentPermanentCode.matches('^[A-Z0-9-]+$') &&
         isValidId(data.academicYearDocId) &&
         isValidYear(data.year) &&
         isValidId(data.offeringId) &&
@@ -427,7 +462,7 @@ service cloud.firestore {
         data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 80 &&
         data.division is string && data.division.size() >= 1 && data.division.size() <= 30 &&
         data.cycle is string && data.cycle.size() >= 1 && data.cycle.size() <= 80 &&
-        data.orientation is string && data.orientation.size() >= 1 && data.orientation.size() <= 140 &&
+        data.orientation is string && data.orientation.size() <= 140 &&
         isValidShift(data.shift) &&
         data.enrollmentType is string && data.enrollmentType in ['Ingresante', 'Reinscripción', 'Pase', 'Repitente'] &&
         data.status is string && data.status in ['Confirmada', 'Pendiente', 'Baja', 'Egresado'] &&
@@ -440,7 +475,7 @@ service cloud.firestore {
         (!('docPhoto' in data) || data.docPhoto is bool) &&
         (!('isRepeater' in data) || data.isRepeater is bool) &&
         data.observations is string && data.observations.size() <= 500 &&
-        data.studentDni is string && data.studentDni.size() >= 5 && data.studentDni.size() <= 20 && data.studentDni.matches('^[0-9A-Za-z.\\-]+$') &&
+        data.studentDni is string && data.studentDni.size() >= 5 && data.studentDni.size() <= 20 && data.studentDni.matches('^[0-9A-Za-z.-]+$') &&
         data.studentLastName is string && data.studentLastName.size() >= 1 && data.studentLastName.size() <= 100 &&
         data.studentFirstName is string && data.studentFirstName.size() >= 1 && data.studentFirstName.size() <= 100 &&
         data.snapshotAddress is string && data.snapshotAddress.size() <= 200 &&
@@ -504,26 +539,36 @@ service cloud.firestore {
 
       allow update: if isVerifiedUser() &&
         isValidId(institutionId) &&
-        isValidInstitution(incoming()) &&
-        incoming().createdByUid == existing().createdByUid &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        (!('createdByUid' in existing()) || incoming().createdByUid == existing().createdByUid) &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
         (
-          isGeneralAdmin() ||
-          (
-            isInstitutionAdmin(institutionId) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'officialName', 'shortName', 'educationLevel', 'modality', 'province', 'department',
-              'locality', 'address', 'cue', 'phone', 'email', 'directorName', 'viceDirectorName',
-              'logoDataUrl', 'currentYear', 'nextStudentNumber', 'nextEnrollmentSeq',
-              'extraNotes', 'templateConfig', 'updatedAt'
-            ])
-          ) ||
           (
             hasInstitutionPerm(institutionId, 'canCreateEnrollments') &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'nextStudentNumber', 'nextEnrollmentSeq', 'updatedAt'
-            ])
+            ]) &&
+            incoming().nextStudentNumber is int &&
+            incoming().nextStudentNumber >= 1 &&
+            incoming().nextStudentNumber <= 9999999 &&
+            incoming().nextEnrollmentSeq is int &&
+            incoming().nextEnrollmentSeq >= 1 &&
+            incoming().nextEnrollmentSeq <= 9999999
+          ) ||
+          (
+            isValidInstitution(incoming()) &&
+            (
+              isGeneralAdmin() ||
+              (
+                isInstitutionAdmin(institutionId) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'officialName', 'shortName', 'educationLevel', 'modality', 'province', 'department',
+                  'locality', 'address', 'cue', 'phone', 'email', 'directorName', 'viceDirectorName',
+                  'logoDataUrl', 'currentYear', 'nextStudentNumber', 'nextEnrollmentSeq',
+                  'extraNotes', 'templateConfig', 'shiftsConfig', 'updatedAt'
+                ])
+              )
+            )
           )
         );
 
@@ -765,13 +810,15 @@ service cloud.firestore {
       allow create: if isVerifiedUser() &&
         isValidId(studentId) &&
         isValidStudent(incoming()) &&
+        'createdByUid' in incoming() &&
+        'updatedByUid' in incoming() &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdByUid == request.auth.uid &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         hasInstitutionPerm(incoming().institutionId, 'canCreateEnrollments') &&
-        existsAfter(/databases/$(database)/documents/institutions/$(incoming().institutionId));
+        exists(/databases/$(database)/documents/institutions/$(incoming().institutionId));
 
       allow update: if isVerifiedUser() &&
         isValidId(studentId) &&
@@ -788,7 +835,10 @@ service cloud.firestore {
             'institutionId' in existing() &&
             incoming().institutionId == existing().institutionId &&
             incoming().ownerId == existing().ownerId &&
-            hasInstitutionPerm(existing().institutionId, 'canEditEnrollments') &&
+            (
+              hasInstitutionPerm(existing().institutionId, 'canEditEnrollments') ||
+              hasInstitutionPerm(existing().institutionId, 'canCreateEnrollments')
+            ) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'dni', 'lastName', 'firstName', 'birthDate', 'gender', 'nationality',
               'address', 'locality', 'phone', 'email',
@@ -806,6 +856,27 @@ service cloud.firestore {
     // =========================================================================
     // COLLECTION: enrollments (Isolated by institutionId + Immutable Creator Audit)
     // =========================================================================
+    function enrollmentStudentMatches(data) {
+      let stuDoc = getAfter(/databases/$(database)/documents/students/$(data.studentId));
+      return stuDoc != null &&
+        stuDoc.data.institutionId == data.institutionId;
+    }
+
+    function enrollmentYearMatches(data) {
+      let yearDoc = get(/databases/$(database)/documents/academicYears/$(data.academicYearDocId));
+      return yearDoc != null &&
+        yearDoc.data.institutionId == data.institutionId &&
+        yearDoc.data.year == data.year;
+    }
+
+    function enrollmentOfferingMatches(data) {
+      let offDoc = get(/databases/$(database)/documents/courseOfferings/$(data.offeringId));
+      return offDoc != null &&
+        offDoc.data.institutionId == data.institutionId &&
+        offDoc.data.year == data.year &&
+        offDoc.data.shift == data.shift;
+    }
+
     match /enrollments/{enrollmentId} {
       allow get: if isVerifiedUser() && isValidId(enrollmentId) && (
         isGeneralAdmin() ||
@@ -819,20 +890,17 @@ service cloud.firestore {
       allow create: if isVerifiedUser() &&
         isValidId(enrollmentId) &&
         isValidEnrollment(incoming()) &&
+        'createdByUid' in incoming() &&
+        'updatedByUid' in incoming() &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdByUid == request.auth.uid &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         hasInstitutionPerm(incoming().institutionId, 'canCreateEnrollments') &&
-        existsAfter(/databases/$(database)/documents/students/$(incoming().studentId)) &&
-        getAfter(/databases/$(database)/documents/students/$(incoming().studentId)).data.institutionId == incoming().institutionId &&
-        existsAfter(/databases/$(database)/documents/academicYears/$(incoming().academicYearDocId)) &&
-        getAfter(/databases/$(database)/documents/academicYears/$(incoming().academicYearDocId)).data.institutionId == incoming().institutionId &&
-        getAfter(/databases/$(database)/documents/academicYears/$(incoming().academicYearDocId)).data.year == incoming().year &&
-        existsAfter(/databases/$(database)/documents/courseOfferings/$(incoming().offeringId)) &&
-        getAfter(/databases/$(database)/documents/courseOfferings/$(incoming().offeringId)).data.institutionId == incoming().institutionId &&
-        getAfter(/databases/$(database)/documents/courseOfferings/$(incoming().offeringId)).data.year == incoming().year;
+        enrollmentStudentMatches(incoming()) &&
+        enrollmentYearMatches(incoming()) &&
+        enrollmentOfferingMatches(incoming());
 
       allow update: if isVerifiedUser() &&
         isValidId(enrollmentId) &&
@@ -855,6 +923,7 @@ service cloud.firestore {
             incoming().ownerId == existing().ownerId &&
             hasInstitutionPerm(existing().institutionId, 'canEditEnrollments') &&
             existing().status != 'Egresado' &&
+            (incoming().offeringId == existing().offeringId || enrollmentOfferingMatches(incoming())) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'offeringId', 'courseOrder', 'courseName', 'division', 'cycle', 'orientation', 'shift',
               'enrollmentType', 'status', 'enrollmentDate',

@@ -10,7 +10,13 @@ import {
   buildFichaFileName,
   downloadBulkFichasZip,
 } from '../lib/pdfFichaGenerator';
-import { LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  collectDistinctShifts,
+  formatShiftLabel,
+  LEVEL_METADATA,
+  UNSPECIFIED_SHIFT_FILTER_VALUE,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import type {
   AcademicYear,
   CourseOffering,
@@ -93,11 +99,17 @@ export function BulkPdfView({
   const [targetYear, setTargetYear] = useState<number>(selectedYear);
   const [courseOrder, setCourseOrder] = useState<number>(1);
   const [offeringId, setOfferingId] = useState<string>('');
+  const [shiftFilter, setShiftFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [lastResult, setLastResult] = useState<string | null>(null);
+
+  const shiftFilterData = useMemo(
+    () => collectDistinctShifts(institution, enrollments),
+    [institution, enrollments]
+  );
 
   const yearOfferings = useMemo(
     () =>
@@ -157,8 +169,13 @@ export function BulkPdfView({
 
     return base
       .filter((e) => {
+        if (shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE) {
+          if ((e.shift ?? '').trim() !== '') return false;
+        } else if (shiftFilter !== 'all') {
+          if ((e.shift ?? '').trim().toLowerCase() !== shiftFilter.toLowerCase()) return false;
+        }
         if (!q) return true;
-        return `${e.year} ${e.enrollmentNumber || ''} ${e.studentPermanentCode} ${e.studentLastName} ${e.studentFirstName} ${e.courseName} ${e.division}`
+        return `${e.year} ${e.enrollmentNumber || ''} ${e.studentPermanentCode} ${e.studentLastName} ${e.studentFirstName} ${e.courseName} ${e.division} ${formatShiftLabel(e.shift)}`
           .toLowerCase()
           .includes(q);
       })
@@ -171,7 +188,7 @@ export function BulkPdfView({
           'es'
         );
       });
-  }, [scope, enrollments, targetYear, effectiveCourseOrder, effectiveOfferingId, searchTerm]);
+  }, [scope, enrollments, targetYear, effectiveCourseOrder, effectiveOfferingId, shiftFilter, searchTerm]);
 
   const finalToGenerate = useMemo(() => {
     if (scope === 'selected_students') {
@@ -365,7 +382,7 @@ export function BulkPdfView({
                     ) : (
                       yearOfferings.map((o) => (
                         <option key={o.id} value={o.id}>
-                          {o.courseName} "{o.division}" — {o.orientation} ({o.shift})
+                          {o.courseName} "{o.division}" — Turno {formatShiftLabel(o.shift)} ({o.orientation})
                         </option>
                       ))
                     )}
@@ -373,7 +390,30 @@ export function BulkPdfView({
                 </div>
               )}
 
-              <div className={scope === 'all_students' ? 'sm:col-span-3' : 'sm:col-span-1'}>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Turno
+                </label>
+                <select
+                  value={shiftFilter}
+                  onChange={(e) => setShiftFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md"
+                >
+                  <option value="all">Todos los turnos</option>
+                  {shiftFilterData.options.map((shiftName) => (
+                    <option key={shiftName} value={shiftName}>
+                      {shiftName}
+                    </option>
+                  ))}
+                  {shiftFilterData.hasUnspecified && (
+                    <option value={UNSPECIFIED_SHIFT_FILTER_VALUE}>
+                      {UNSPECIFIED_SHIFT_LABEL}
+                    </option>
+                  )}
+                </select>
+              </div>
+
+              <div className={scope === 'all_students' ? 'sm:col-span-2' : 'sm:col-span-1'}>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                   Filtrar listado
                 </label>
@@ -441,6 +481,7 @@ export function BulkPdfView({
                       {scope === 'selected_students' && <th className="py-2.5 px-3 w-10">Sel.</th>}
                       <th className="py-2.5 px-4">Estudiante</th>
                       <th className="py-2.5 px-4">Año / {levelMeta.unitSingular}</th>
+                      <th className="py-2.5 px-4">Turno</th>
                       <th className="py-2.5 px-4">Archivo PDF</th>
                       <th className="py-2.5 px-4 text-right">Ficha individual</th>
                     </tr>
@@ -485,8 +526,11 @@ export function BulkPdfView({
                             </span>
                             <span className="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
                             <span>
-                              {enr.courseName} {enr.division}
+                              {enr.courseName} "{enr.division}"
                             </span>
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                            {formatShiftLabel(enr.shift)}
                           </td>
                           <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 dark:text-slate-400">
                             {fileName}

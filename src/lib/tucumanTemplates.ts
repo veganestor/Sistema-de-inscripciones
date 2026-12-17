@@ -1,5 +1,7 @@
 import type {
   EducationLevel,
+  Institution,
+  InstitutionShiftOption,
   InstitutionTemplateConfig,
   SchoolShift,
   TemplateKey,
@@ -12,6 +14,78 @@ import type {
  * The system never hardcodes 2027 in runtime logic.
  */
 export const INITIAL_BOOTSTRAP_YEAR = 2027;
+
+export const UNSPECIFIED_SHIFT_LABEL = 'Sin especificar' as const;
+export const UNSPECIFIED_SHIFT_FILTER_VALUE = '__UNSPECIFIED__' as const;
+export const DEFAULT_SHIFT_NAMES = ['Mañana', 'Tarde', 'Vespertino', 'Noche'] as const;
+
+export function createDefaultShiftsConfig(): InstitutionShiftOption[] {
+  return [
+    { id: 'manana', name: 'Mañana', active: true },
+    { id: 'tarde', name: 'Tarde', active: true },
+    { id: 'vespertino', name: 'Vespertino', active: true },
+    { id: 'noche', name: 'Noche', active: true },
+  ];
+}
+
+export function getInstitutionShifts(
+  institution?: Pick<Institution, 'shiftsConfig'> | null
+): InstitutionShiftOption[] {
+  if (Array.isArray(institution?.shiftsConfig) && institution.shiftsConfig.length > 0) {
+    return institution.shiftsConfig;
+  }
+  return createDefaultShiftsConfig();
+}
+
+export function getActiveInstitutionShifts(
+  institution?: Pick<Institution, 'shiftsConfig'> | null
+): InstitutionShiftOption[] {
+  const all = getInstitutionShifts(institution);
+  const active = all.filter((s) => s.active && s.name.trim().length > 0);
+  return active.length > 0 ? active : createDefaultShiftsConfig();
+}
+
+/**
+ * Formats a shift for display without ever inferring or assigning a shift automatically.
+ * Legacy records with empty or missing shift always show "Sin especificar".
+ */
+export function formatShiftLabel(shift?: string | null): string {
+  const clean = (shift ?? '').trim();
+  return clean.length > 0 ? clean : UNSPECIFIED_SHIFT_LABEL;
+}
+
+/**
+ * Collects shift filter options from the institution's configured shifts plus any
+ * distinct historical shifts present in records, while flagging records with empty shift.
+ */
+export function collectDistinctShifts(
+  institution: Pick<Institution, 'shiftsConfig'> | null | undefined,
+  records: Array<{ shift?: string | null }>
+): { options: string[]; hasUnspecified: boolean } {
+  const seen = new Map<string, string>();
+  let hasUnspecified = false;
+
+  for (const opt of getInstitutionShifts(institution)) {
+    const clean = opt.name.trim();
+    if (clean && !seen.has(clean.toLowerCase())) {
+      seen.set(clean.toLowerCase(), clean);
+    }
+  }
+
+  for (const rec of records) {
+    const clean = (rec.shift ?? '').trim();
+    if (!clean) {
+      hasUnspecified = true;
+    } else if (!seen.has(clean.toLowerCase())) {
+      seen.set(clean.toLowerCase(), clean);
+    }
+  }
+
+  return {
+    options: Array.from(seen.values()),
+    hasUnspecified,
+  };
+}
 
 export const EDUCATION_LEVELS: EducationLevel[] = [
   'Educación Inicial',

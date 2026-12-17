@@ -17,6 +17,9 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   buildDefaultTemplateConfig,
   buildOfferingsTemplateForLevel,
+  createDefaultShiftsConfig,
+  formatShiftLabel,
+  getActiveInstitutionShifts,
   getDefaultPermissionsForRole,
   INITIAL_BOOTSTRAP_YEAR,
   type OfferingTemplateItem,
@@ -34,6 +37,7 @@ import {
   type Enrollment,
   type EnrollmentFormInput,
   type Institution,
+  type InstitutionShiftOption,
   type InstitutionTemplateConfig,
   type ModificationType,
   type ParentInfo,
@@ -127,6 +131,46 @@ function sanitizeTemplateConfig(
     requiredDocs,
     customFields,
   };
+}
+
+function sanitizeShiftsConfig(raw?: InstitutionShiftOption[]): InstitutionShiftOption[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return createDefaultShiftsConfig();
+  }
+  const seenNames = new Set<string>();
+  const cleaned: InstitutionShiftOption[] = [];
+
+  for (let i = 0; i < raw.length && cleaned.length < 12; i++) {
+    const item = raw[i];
+    const name = clampString(item?.name, FIELD_LIMITS.shift);
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (seenNames.has(lower)) continue;
+    seenNames.add(lower);
+
+    const rawId = (item?.id || name)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .slice(0, 40);
+
+    cleaned.push({
+      id: rawId || `turno_${i + 1}`,
+      name,
+      active: Boolean(item?.active),
+    });
+  }
+
+  if (cleaned.length === 0) {
+    return createDefaultShiftsConfig();
+  }
+
+  if (!cleaned.some((s) => s.active)) {
+    cleaned[0] = { ...cleaned[0], active: true };
+  }
+
+  return cleaned;
 }
 
 function sanitizeParentInfo(p?: Partial<ParentInfo>): ParentInfo {
@@ -528,6 +572,7 @@ export interface CreateInstitutionInput {
   currentYear: number;
   extraNotes: string;
   templateConfig?: Partial<InstitutionTemplateConfig>;
+  shiftsConfig?: InstitutionShiftOption[];
   initialOfferings?: OfferingTemplateItem[];
   orientedTrack?: string;
   updateAdminProfile?: {
@@ -545,6 +590,7 @@ export async function createInstitutionWithSetup(
   const officialName = clampString(input.officialName, FIELD_LIMITS.schoolName) || 'Institución Educativa';
   const shortName = clampString(input.shortName, FIELD_LIMITS.shortName) || deriveShortName(officialName);
   const templateConfig = sanitizeTemplateConfig(input.templateConfig, input.educationLevel);
+  const shiftsConfig = sanitizeShiftsConfig(input.shiftsConfig);
   const yearDocId = buildAcademicYearDocId(instId, year);
 
   const batch = writeBatch(db);
@@ -570,6 +616,7 @@ export async function createInstitutionWithSetup(
     extraNotes: clampString(input.extraNotes, FIELD_LIMITS.notes),
     active: true,
     templateConfig,
+    shiftsConfig,
     createdByUid: actor.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -663,6 +710,7 @@ export async function updateInstitution(
     extraNotes: string;
     active?: boolean;
     templateConfig: InstitutionTemplateConfig;
+    shiftsConfig?: InstitutionShiftOption[];
   },
   actor: AppUser
 ): Promise<void> {
@@ -688,6 +736,10 @@ export async function updateInstitution(
     templateConfig: sanitizeTemplateConfig(updates.templateConfig, updates.educationLevel),
     updatedAt: serverTimestamp(),
   };
+
+  if (Array.isArray(updates.shiftsConfig) && updates.shiftsConfig.length > 0) {
+    payload.shiftsConfig = sanitizeShiftsConfig(updates.shiftsConfig);
+  }
 
   if (actor.role === 'ADMINISTRADOR_GENERAL' && typeof updates.active === 'boolean') {
     payload.active = updates.active;
@@ -960,6 +1012,10 @@ export async function createCourseOffering(params: {
   const path = `courseOfferings/${offeringId}`;
   const courseName = clampString(params.courseName, FIELD_LIMITS.courseName) || '1.º Año';
   const division = clampString(params.division, FIELD_LIMITS.division) || 'A';
+  const cleanShift = clampString(params.shift, FIELD_LIMITS.shift);
+  if (!cleanShift) {
+    throw new Error('Debés indicar un turno válido para la oferta educativa.');
+  }
 
   try {
     await setDoc(doc(db, 'courseOfferings', offeringId), {
@@ -972,7 +1028,7 @@ export async function createCourseOffering(params: {
       division,
       cycle: clampString(params.cycle, FIELD_LIMITS.cycle) || 'General',
       orientation: clampString(params.orientation, FIELD_LIMITS.orientation) || 'General',
-      shift: params.shift,
+      shift: cleanShift,
       capacity: clampInt(params.capacity, 1, 300, 30),
       active: true,
       createdAt: serverTimestamp(),
@@ -988,7 +1044,7 @@ export async function createCourseOffering(params: {
     entityType: 'oferta_educativa',
     entityId: offeringId,
     entityLabel: `${courseName} "${division}" (${params.year})`,
-    summary: `Alta de oferta educativa ${courseName} "${division}" · ${params.cycle} · Turno ${params.shift}.`,
+    summary: `Alta de oferta educativa ${courseName} "${division}" · ${params.cycle} · Turno ${cleanShift}.`,
     actor: params.actor,
   });
 
@@ -1013,6 +1069,10 @@ export async function updateCourseOffering(
   const path = `courseOfferings/${offeringId}`;
   const courseName = clampString(updates.courseName, FIELD_LIMITS.courseName) || '1.º Año';
   const division = clampString(updates.division, FIELD_LIMITS.division) || 'A';
+  const cleanShift = clampString(updates.shift, FIELD_LIMITS.shift);
+  if (!cleanShift) {
+    throw new Error('Debés seleccionar un turno válido para la oferta educativa.');
+  }
 
   try {
     await updateDoc(doc(db, 'courseOfferings', offeringId), {
@@ -1021,7 +1081,7 @@ export async function updateCourseOffering(
       division,
       cycle: clampString(updates.cycle, FIELD_LIMITS.cycle) || 'General',
       orientation: clampString(updates.orientation, FIELD_LIMITS.orientation) || 'General',
-      shift: updates.shift,
+      shift: cleanShift,
       capacity: clampInt(updates.capacity, 1, 300, 30),
       active: Boolean(updates.active),
       updatedAt: serverTimestamp(),
@@ -1036,7 +1096,7 @@ export async function updateCourseOffering(
     entityType: 'oferta_educativa',
     entityId: offeringId,
     entityLabel: `${courseName} "${division}"`,
-    summary: `Modificación de oferta educativa (cupo ${updates.capacity}, ${updates.active ? 'activa' : 'inactiva'}).`,
+    summary: `Modificación de oferta educativa (Turno ${cleanShift}, cupo ${updates.capacity}, ${updates.active ? 'activa' : 'inactiva'}).`,
     actor,
   });
 }
@@ -1127,6 +1187,74 @@ export async function copyOfferingsToYear(params: {
 // STUDENTS & ENROLLMENTS (With Mandatory Responsible User & Immutable Creator)
 // ============================================================================
 
+const VALID_ENROLLMENT_TYPES = ['Ingresante', 'Reinscripción', 'Pase', 'Repitente'] as const;
+const VALID_ENROLLMENT_STATUSES = ['Confirmada', 'Pendiente', 'Baja', 'Egresado'] as const;
+
+function validateAndResolveEnrollmentShift(params: {
+  requestedShift: string | undefined | null;
+  offering: CourseOffering;
+  institution?: Institution;
+  allowInactiveIfUnchanged?: string | null;
+}): SchoolShift {
+  const requested = clampString(params.requestedShift, FIELD_LIMITS.shift);
+  if (!requested) {
+    throw new Error('Debés seleccionar un turno obligatorio antes de guardar la inscripción.');
+  }
+
+  const offeringShift = clampString(params.offering.shift, FIELD_LIMITS.shift);
+  if (!offeringShift || offeringShift.toLowerCase() !== requested.toLowerCase()) {
+    throw new Error(
+      `El turno seleccionado («${requested}») no coincide con la oferta educativa configurada para ${params.offering.courseName} "${params.offering.division}" (${formatShiftLabel(offeringShift)}).`
+    );
+  }
+
+  if (params.institution) {
+    const activeShifts = getActiveInstitutionShifts(params.institution);
+    const isEnabled = activeShifts.some((s) => s.name.trim().toLowerCase() === requested.toLowerCase());
+    const unchangedLegacy =
+      Boolean(params.allowInactiveIfUnchanged) &&
+      params.allowInactiveIfUnchanged!.trim().toLowerCase() === requested.toLowerCase();
+
+    if (!isEnabled && !unchangedLegacy) {
+      throw new Error(
+        `El turno «${requested}» no está habilitado actualmente en la configuración de la institución.`
+      );
+    }
+  }
+
+  return offeringShift;
+}
+
+function sanitizeOfferingSnapshot(offering: CourseOffering, validatedShift: SchoolShift) {
+  return {
+    offeringId: offering.id,
+    courseOrder: clampInt(offering.courseOrder, 1, 20, 1),
+    courseName: clampString(offering.courseName, FIELD_LIMITS.courseName) || '1.º Año',
+    division: clampString(offering.division, FIELD_LIMITS.division) || 'A',
+    cycle: clampString(offering.cycle, FIELD_LIMITS.cycle) || 'General',
+    orientation: clampString(offering.orientation, FIELD_LIMITS.orientation) || 'General',
+    shift: validatedShift,
+  };
+}
+
+function sanitizeEnrollmentType(raw: string | undefined | null) {
+  const val = (raw ?? '').trim();
+  return (VALID_ENROLLMENT_TYPES as readonly string[]).includes(val)
+    ? (val as (typeof VALID_ENROLLMENT_TYPES)[number])
+    : 'Ingresante';
+}
+
+function sanitizeEnrollmentStatus(raw: string | undefined | null) {
+  const val = (raw ?? '').trim();
+  return (VALID_ENROLLMENT_STATUSES as readonly string[]).includes(val)
+    ? (val as (typeof VALID_ENROLLMENT_STATUSES)[number])
+    : 'Confirmada';
+}
+
+function getActorDisplayName(actor: AppUser): string {
+  return clampString(actor.fullName, FIELD_LIMITS.name) || clampString(actor.email, FIELD_LIMITS.name) || 'Usuario';
+}
+
 function sanitizeStudentFields(input: StudentFormInput) {
   return {
     dni: sanitizeDni(input.dni),
@@ -1160,12 +1288,34 @@ export async function createNewStudentAndEnrollment(params: {
   enrollmentInput: EnrollmentFormInput;
 }): Promise<{ studentId: string; enrollmentId: string; permanentCode: string; enrollmentNumber: string }> {
   const { institution, actor, academicYear, offering, studentInput, enrollmentInput } = params;
+
+  if (academicYear.institutionId !== institution.id) {
+    throw new Error('El ciclo lectivo seleccionado no pertenece a la institución activa.');
+  }
+  if (offering.institutionId !== institution.id || offering.year !== academicYear.year) {
+    throw new Error('El curso/división seleccionado no corresponde a la institución o ciclo lectivo activo.');
+  }
+  if (!offering.active) {
+    throw new Error('La oferta educativa seleccionada está desactivada. Elegí un curso, división y turno activos.');
+  }
+
+  const validatedShift = validateAndResolveEnrollmentShift({
+    requestedShift: enrollmentInput.shift,
+    offering,
+    institution,
+  });
+
+  const cleanYear = clampInt(academicYear.year, FIELD_LIMITS.yearMin, FIELD_LIMITS.yearMax, INITIAL_BOOTSTRAP_YEAR);
   const studentId = makeDocId('stu');
   const permanentCode = formatPermanentCode(institution.nextStudentNumber || 1);
   const enrollmentSeq = institution.nextEnrollmentSeq || 1;
-  const enrollmentNumber = formatEnrollmentNumber(academicYear.year, enrollmentSeq);
-  const enrollmentId = buildEnrollmentDocId(studentId, academicYear.year);
+  const enrollmentNumber = formatEnrollmentNumber(cleanYear, enrollmentSeq);
+  const enrollmentId = buildEnrollmentDocId(studentId, cleanYear);
   const cleanStudent = sanitizeStudentFields(studentInput);
+  const cleanOffering = sanitizeOfferingSnapshot(offering, validatedShift);
+  const actorName = getActorDisplayName(actor);
+  const cleanType = sanitizeEnrollmentType(enrollmentInput.enrollmentType);
+  const cleanStatus = sanitizeEnrollmentStatus(enrollmentInput.status);
 
   const batch = writeBatch(db);
 
@@ -1175,9 +1325,9 @@ export async function createNewStudentAndEnrollment(params: {
     permanentCode,
     ...cleanStudent,
     createdByUid: actor.uid,
-    createdByName: actor.fullName,
+    createdByName: actorName,
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -1189,16 +1339,10 @@ export async function createNewStudentAndEnrollment(params: {
     studentId,
     studentPermanentCode: permanentCode,
     academicYearDocId: academicYear.id,
-    year: academicYear.year,
-    offeringId: offering.id,
-    courseOrder: offering.courseOrder,
-    courseName: offering.courseName,
-    division: offering.division,
-    cycle: offering.cycle,
-    orientation: offering.orientation,
-    shift: offering.shift,
-    enrollmentType: enrollmentInput.enrollmentType,
-    status: enrollmentInput.status,
+    year: cleanYear,
+    ...cleanOffering,
+    enrollmentType: cleanType,
+    status: cleanStatus,
     enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
     docDni: Boolean(enrollmentInput.docDni),
     docBirthCert: Boolean(enrollmentInput.docBirthCert),
@@ -1206,7 +1350,7 @@ export async function createNewStudentAndEnrollment(params: {
     docMedical: Boolean(enrollmentInput.docMedical),
     docCuil: Boolean(enrollmentInput.docCuil),
     docPhoto: Boolean(enrollmentInput.docPhoto),
-    isRepeater: Boolean(enrollmentInput.isRepeater || enrollmentInput.enrollmentType === 'Repitente'),
+    isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
     observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
     studentDni: cleanStudent.dni,
     studentLastName: cleanStudent.lastName,
@@ -1219,9 +1363,9 @@ export async function createNewStudentAndEnrollment(params: {
     snapshotGuardianDni: cleanStudent.guardianDni,
     snapshotGuardianPhone: cleanStudent.guardianPhone,
     createdByUid: actor.uid,
-    createdByName: actor.fullName,
+    createdByName: actorName,
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     lastModificationType: 'Creación' as ModificationType,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1245,7 +1389,7 @@ export async function createNewStudentAndEnrollment(params: {
     entityType: 'inscripcion',
     entityId: enrollmentId,
     entityLabel: `${cleanStudent.lastName}, ${cleanStudent.firstName} (${enrollmentNumber})`,
-    summary: `Nueva inscripción en ${offering.courseName} "${offering.division}" (${academicYear.year}) · Legajo ${permanentCode}.`,
+    summary: `Nueva inscripción en ${cleanOffering.courseName} "${cleanOffering.division}" · Turno ${cleanOffering.shift} (${cleanYear}) · Legajo ${permanentCode}.`,
     actor,
   });
 
@@ -1262,17 +1406,60 @@ export async function reenrollExistingStudent(params: {
   enrollmentInput: EnrollmentFormInput;
 }): Promise<{ enrollmentId: string; enrollmentNumber: string }> {
   const { institution, actor, student, updatedStudentInput, academicYear, offering, enrollmentInput } = params;
-  const enrollmentId = buildEnrollmentDocId(student.id, academicYear.year);
+
+  if (student.institutionId !== institution.id) {
+    throw new Error('El alumno seleccionado no pertenece a la institución activa.');
+  }
+  if (academicYear.institutionId !== institution.id) {
+    throw new Error('El ciclo lectivo seleccionado no pertenece a la institución activa.');
+  }
+  if (offering.institutionId !== institution.id || offering.year !== academicYear.year) {
+    throw new Error('El curso/división seleccionado no corresponde a la institución o ciclo lectivo activo.');
+  }
+  if (!offering.active) {
+    throw new Error('La oferta educativa seleccionada está desactivada. Elegí un curso, división y turno activos.');
+  }
+
+  const validatedShift = validateAndResolveEnrollmentShift({
+    requestedShift: enrollmentInput.shift,
+    offering,
+    institution,
+  });
+
+  const cleanYear = clampInt(academicYear.year, FIELD_LIMITS.yearMin, FIELD_LIMITS.yearMax, INITIAL_BOOTSTRAP_YEAR);
+  const enrollmentId = buildEnrollmentDocId(student.id, cleanYear);
+
+  // Prevent duplicating an active enrollment of the same student in the same cycle
+  try {
+    const existingSnap = await getDoc(doc(db, 'enrollments', enrollmentId));
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Partial<Enrollment>;
+      if (existingData.status !== 'Baja') {
+        throw new Error(
+          `El alumno ya registra una inscripción activa en el ciclo lectivo ${cleanYear} (${existingData.courseName || ''} "${existingData.division || ''}", Turno ${formatShiftLabel(existingData.shift)}). Editá esa inscripción en lugar de duplicarla.`
+        );
+      }
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('ya registra una inscripción activa')) {
+      throw error;
+    }
+  }
+
   const enrollmentSeq = institution.nextEnrollmentSeq || 1;
-  const enrollmentNumber = formatEnrollmentNumber(academicYear.year, enrollmentSeq);
+  const enrollmentNumber = formatEnrollmentNumber(cleanYear, enrollmentSeq);
   const cleanStudent = sanitizeStudentFields(updatedStudentInput);
+  const cleanOffering = sanitizeOfferingSnapshot(offering, validatedShift);
+  const actorName = getActorDisplayName(actor);
+  const cleanType = sanitizeEnrollmentType(enrollmentInput.enrollmentType);
+  const cleanStatus = sanitizeEnrollmentStatus(enrollmentInput.status);
 
   const batch = writeBatch(db);
 
   batch.update(doc(db, 'students', student.id), {
     ...cleanStudent,
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     updatedAt: serverTimestamp(),
   });
 
@@ -1283,16 +1470,10 @@ export async function reenrollExistingStudent(params: {
     studentId: student.id,
     studentPermanentCode: student.permanentCode,
     academicYearDocId: academicYear.id,
-    year: academicYear.year,
-    offeringId: offering.id,
-    courseOrder: offering.courseOrder,
-    courseName: offering.courseName,
-    division: offering.division,
-    cycle: offering.cycle,
-    orientation: offering.orientation,
-    shift: offering.shift,
-    enrollmentType: enrollmentInput.enrollmentType,
-    status: enrollmentInput.status,
+    year: cleanYear,
+    ...cleanOffering,
+    enrollmentType: cleanType,
+    status: cleanStatus,
     enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
     docDni: Boolean(enrollmentInput.docDni),
     docBirthCert: Boolean(enrollmentInput.docBirthCert),
@@ -1300,7 +1481,7 @@ export async function reenrollExistingStudent(params: {
     docMedical: Boolean(enrollmentInput.docMedical),
     docCuil: Boolean(enrollmentInput.docCuil),
     docPhoto: Boolean(enrollmentInput.docPhoto),
-    isRepeater: Boolean(enrollmentInput.isRepeater || enrollmentInput.enrollmentType === 'Repitente'),
+    isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
     observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
     studentDni: cleanStudent.dni,
     studentLastName: cleanStudent.lastName,
@@ -1313,9 +1494,9 @@ export async function reenrollExistingStudent(params: {
     snapshotGuardianDni: cleanStudent.guardianDni,
     snapshotGuardianPhone: cleanStudent.guardianPhone,
     createdByUid: actor.uid,
-    createdByName: actor.fullName,
+    createdByName: actorName,
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     lastModificationType: 'Creación' as ModificationType,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1338,7 +1519,7 @@ export async function reenrollExistingStudent(params: {
     entityType: 'inscripcion',
     entityId: enrollmentId,
     entityLabel: `${cleanStudent.lastName}, ${cleanStudent.firstName} (${enrollmentNumber})`,
-    summary: `Reinscripción anual en ${offering.courseName} "${offering.division}" (${academicYear.year}) · Legajo ${student.permanentCode}.`,
+    summary: `Reinscripción anual en ${cleanOffering.courseName} "${cleanOffering.division}" · Turno ${cleanOffering.shift} (${cleanYear}) · Legajo ${student.permanentCode}.`,
     actor,
   });
 
@@ -1353,11 +1534,12 @@ export async function updateStudentProfile(
 ): Promise<void> {
   const path = `students/${studentId}`;
   const cleanStudent = sanitizeStudentFields(input);
+  const actorName = getActorDisplayName(actor);
   try {
     await updateDoc(doc(db, 'students', studentId), {
       ...cleanStudent,
       updatedByUid: actor.uid,
-      updatedByName: actor.fullName,
+      updatedByName: actorName,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1376,18 +1558,33 @@ export async function updateStudentProfile(
 }
 
 export async function updateEnrollmentPlacement(params: {
+  institution?: Institution;
   existing: Enrollment;
   offering: CourseOffering;
   enrollmentInput: EnrollmentFormInput;
   updatedStudentInput?: StudentFormInput;
   actor: AppUser;
 }): Promise<void> {
-  const { existing, offering, enrollmentInput, updatedStudentInput, actor } = params;
+  const { institution, existing, offering, enrollmentInput, updatedStudentInput, actor } = params;
   const path = `enrollments/${existing.id}`;
 
-  const courseChanged = existing.offeringId !== offering.id;
-  const becameBaja = existing.status !== 'Baja' && enrollmentInput.status === 'Baja';
-  const statusChanged = existing.status !== enrollmentInput.status;
+  const validatedShift = validateAndResolveEnrollmentShift({
+    requestedShift: enrollmentInput.shift,
+    offering,
+    institution,
+    allowInactiveIfUnchanged: existing.shift,
+  });
+
+  const cleanOffering = sanitizeOfferingSnapshot(offering, validatedShift);
+  const actorName = getActorDisplayName(actor);
+  const cleanType = sanitizeEnrollmentType(enrollmentInput.enrollmentType);
+  const cleanStatus = sanitizeEnrollmentStatus(enrollmentInput.status);
+
+  const courseChanged =
+    existing.offeringId !== cleanOffering.offeringId ||
+    (existing.shift || '').trim().toLowerCase() !== cleanOffering.shift.toLowerCase();
+  const becameBaja = existing.status !== 'Baja' && cleanStatus === 'Baja';
+  const statusChanged = existing.status !== cleanStatus;
 
   let modType: ModificationType = 'Modificación de datos';
   let auditAction: AuditActionType = 'MODIFICACION_INSCRIPCION';
@@ -1404,15 +1601,9 @@ export async function updateEnrollmentPlacement(params: {
   }
 
   const updatePayload: Record<string, unknown> = {
-    offeringId: offering.id,
-    courseOrder: offering.courseOrder,
-    courseName: offering.courseName,
-    division: offering.division,
-    cycle: offering.cycle,
-    orientation: offering.orientation,
-    shift: offering.shift,
-    enrollmentType: enrollmentInput.enrollmentType,
-    status: enrollmentInput.status,
+    ...cleanOffering,
+    enrollmentType: cleanType,
+    status: cleanStatus,
     enrollmentDate: clampString(enrollmentInput.enrollmentDate, FIELD_LIMITS.date),
     docDni: Boolean(enrollmentInput.docDni),
     docBirthCert: Boolean(enrollmentInput.docBirthCert),
@@ -1420,10 +1611,10 @@ export async function updateEnrollmentPlacement(params: {
     docMedical: Boolean(enrollmentInput.docMedical),
     docCuil: Boolean(enrollmentInput.docCuil),
     docPhoto: Boolean(enrollmentInput.docPhoto),
-    isRepeater: Boolean(enrollmentInput.isRepeater || enrollmentInput.enrollmentType === 'Repitente'),
+    isRepeater: Boolean(enrollmentInput.isRepeater || cleanType === 'Repitente'),
     observations: clampString(enrollmentInput.observations, FIELD_LIMITS.observations),
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     lastModificationType: modType,
     updatedAt: serverTimestamp(),
   };
@@ -1449,11 +1640,11 @@ export async function updateEnrollmentPlacement(params: {
   }
 
   const changeDetail = courseChanged
-    ? `Cambio de curso: ${existing.courseName} "${existing.division}" → ${offering.courseName} "${offering.division}".`
+    ? `Cambio de ubicación: ${existing.courseName} "${existing.division}" (${formatShiftLabel(existing.shift)}) → ${cleanOffering.courseName} "${cleanOffering.division}" (${cleanOffering.shift}).`
     : becameBaja
       ? `Baja lógica de inscripción (${existing.year}).`
       : statusChanged
-        ? `Cambio de estado: ${existing.status} → ${enrollmentInput.status}.`
+        ? `Cambio de estado: ${existing.status} → ${cleanStatus}.`
         : `Actualización de documentación u observaciones (${existing.year}).`;
 
   await recordAuditLog({
@@ -1479,28 +1670,29 @@ export async function transferEnrollmentToInstitution(params: {
   actor: AppUser;
 }): Promise<void> {
   const { enrollment, sourceInstitution, targetInstitution, targetYear, targetOffering, actor } = params;
+  const validatedShift = validateAndResolveEnrollmentShift({
+    requestedShift: targetOffering.shift,
+    offering: targetOffering,
+    institution: targetInstitution,
+  });
+  const cleanOffering = sanitizeOfferingSnapshot(targetOffering, validatedShift);
+  const actorName = getActorDisplayName(actor);
   const batch = writeBatch(db);
 
   batch.update(doc(db, 'students', enrollment.studentId), {
     institutionId: targetInstitution.id,
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     updatedAt: serverTimestamp(),
   });
 
   batch.update(doc(db, 'enrollments', enrollment.id), {
     institutionId: targetInstitution.id,
     academicYearDocId: targetYear.id,
-    offeringId: targetOffering.id,
-    courseOrder: targetOffering.courseOrder,
-    courseName: targetOffering.courseName,
-    division: targetOffering.division,
-    cycle: targetOffering.cycle,
-    orientation: targetOffering.orientation,
-    shift: targetOffering.shift,
+    ...cleanOffering,
     enrollmentType: 'Pase',
     updatedByUid: actor.uid,
-    updatedByName: actor.fullName,
+    updatedByName: actorName,
     lastModificationType: 'Cambio de institución' as ModificationType,
     updatedAt: serverTimestamp(),
   });
@@ -1512,7 +1704,7 @@ export async function transferEnrollmentToInstitution(params: {
   }
 
   const label = `${enrollment.studentLastName}, ${enrollment.studentFirstName} (${enrollment.enrollmentNumber || enrollment.studentPermanentCode})`;
-  const summary = `Pase institucional: ${sourceInstitution.officialName} → ${targetInstitution.officialName} (${targetOffering.courseName} "${targetOffering.division}", ${targetYear.year}).`;
+  const summary = `Pase institucional: ${sourceInstitution.officialName} → ${targetInstitution.officialName} (${targetOffering.courseName} "${targetOffering.division}", Turno ${cleanOffering.shift}, ${targetYear.year}).`;
 
   await Promise.all([
     recordAuditLog({

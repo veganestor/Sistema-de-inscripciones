@@ -5,7 +5,13 @@ import {
   exportStudentHistoryToExcel,
   type ExportScope,
 } from '../lib/excelExport';
-import { LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  collectDistinctShifts,
+  formatShiftLabel,
+  LEVEL_METADATA,
+  UNSPECIFIED_SHIFT_FILTER_VALUE,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import type {
   AcademicYear,
   AuditLogEntry,
@@ -88,18 +94,25 @@ export function ExcelExportView({
   );
   const [courseOrder, setCourseOrder] = useState<number>(1);
   const [offeringId, setOfferingId] = useState<string>('');
+  const [shiftFilter, setShiftFilter] = useState<string>('all');
   const [studentSearch, setStudentSearch] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState<string>(students[0]?.id || '');
+
+  const shiftFilterData = useMemo(
+    () => collectDistinctShifts(institution, enrollments),
+    [institution, enrollments]
+  );
 
   const yearOfferings = useMemo(
     () =>
       offerings
         .filter((o) => o.year === singleYear)
-        .sort((a, b) =>
-          a.courseOrder !== b.courseOrder
-            ? a.courseOrder - b.courseOrder
-            : a.division.localeCompare(b.division, 'es')
-        ),
+        .sort((a, b) => {
+          if (a.courseOrder !== b.courseOrder) return a.courseOrder - b.courseOrder;
+          const divCmp = a.division.localeCompare(b.division, 'es');
+          if (divCmp !== 0) return divCmp;
+          return formatShiftLabel(a.shift).localeCompare(formatShiftLabel(b.shift), 'es');
+        }),
     [offerings, singleYear]
   );
 
@@ -136,26 +149,40 @@ export function ExcelExportView({
   );
 
   const previewEnrollments = useMemo(() => {
+    let base: Enrollment[];
     switch (scope) {
       case 'all_years':
-        return enrollments;
+        base = enrollments;
+        break;
       case 'single_year':
-        return enrollments.filter((e) => e.year === singleYear);
+        base = enrollments.filter((e) => e.year === singleYear);
+        break;
       case 'multiple_years':
-        return enrollments.filter((e) => multiYears.includes(e.year));
+        base = enrollments.filter((e) => multiYears.includes(e.year));
+        break;
       case 'course_of_year':
-        return enrollments.filter(
+        base = enrollments.filter(
           (e) => e.year === singleYear && e.courseOrder === effectiveCourseOrder
         );
+        break;
       case 'division_of_year':
-        return enrollments.filter(
+        base = enrollments.filter(
           (e) => e.year === singleYear && e.offeringId === effectiveOfferingId
         );
+        break;
       case 'student_history':
         return activeStudent
           ? enrollments.filter((e) => e.studentId === activeStudent.id)
           : [];
     }
+
+    if (shiftFilter === 'all') return base;
+    if (shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE) {
+      return base.filter((e) => !e.shift || !e.shift.trim());
+    }
+    return base.filter(
+      (e) => (e.shift || '').trim().toLowerCase() === shiftFilter.toLowerCase()
+    );
   }, [
     scope,
     enrollments,
@@ -164,6 +191,7 @@ export function ExcelExportView({
     effectiveCourseOrder,
     effectiveOfferingId,
     activeStudent,
+    shiftFilter,
   ]);
 
   const toggleMultiYear = (yr: number) => {
@@ -214,8 +242,14 @@ export function ExcelExportView({
     } else if (scope === 'division_of_year') {
       const off = yearOfferings.find((o) => o.id === effectiveOfferingId);
       fileNameBase = off
-        ? `Inscripciones_${singleYear}_${off.courseName}_${off.division}`
+        ? `Inscripciones_${singleYear}_${off.courseName}_${off.division}_Turno_${formatShiftLabel(off.shift)}`
         : `Inscripciones_${singleYear}_Division`;
+    }
+
+    if (shiftFilter !== 'all' && scope !== 'division_of_year') {
+      const shiftSegment =
+        shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE ? 'Sin_Especificar' : shiftFilter;
+      fileNameBase = `${fileNameBase}_Turno_${shiftSegment}`;
     }
 
     const fileName = exportEnrollmentsToExcel({
@@ -226,10 +260,14 @@ export function ExcelExportView({
       fileNameBase,
       includeYearSummarySheet: includeSummary,
     });
+    const shiftSummaryNote =
+      shiftFilter === 'all'
+        ? ''
+        : ` — Turno ${shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE ? UNSPECIFIED_SHIFT_LABEL : shiftFilter}`;
     void onLogDocumentActivity({
       actionType: 'EXPORTACION_EXCEL',
       entityLabel: fileName,
-      summary: `Exportación Excel (${scope}) de ${previewEnrollments.length} inscripciones de ${institution.officialName}.`,
+      summary: `Exportación Excel (${scope}${shiftSummaryNote}) de ${previewEnrollments.length} inscripciones de ${institution.officialName}.`,
     });
   };
 
@@ -364,7 +402,7 @@ export function ExcelExportView({
                       ) : (
                         yearOfferings.map((o) => (
                           <option key={o.id} value={o.id}>
-                            {o.courseName} "{o.division}" — {o.orientation} ({o.shift})
+                            {o.courseName} "{o.division}" — Turno {formatShiftLabel(o.shift)} ({o.orientation})
                           </option>
                         ))
                       )}
@@ -431,6 +469,31 @@ export function ExcelExportView({
               </div>
             )}
 
+            {scope !== 'student_history' && (
+              <div className="max-w-xs">
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Filtrar por turno
+                </label>
+                <select
+                  value={shiftFilter}
+                  onChange={(e) => setShiftFilter(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0F3D6E]"
+                >
+                  <option value="all">Todos los turnos</option>
+                  {shiftFilterData.options.map((sh) => (
+                    <option key={sh} value={sh}>
+                      Turno {sh}
+                    </option>
+                  ))}
+                  {shiftFilterData.hasUnspecified && (
+                    <option value={UNSPECIFIED_SHIFT_FILTER_VALUE}>
+                      {UNSPECIFIED_SHIFT_LABEL}
+                    </option>
+                  )}
+                </select>
+              </div>
+            )}
+
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
                 <FileSpreadsheet className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
@@ -481,6 +544,7 @@ export function ExcelExportView({
                       <th className="py-2 px-3">N.º Inscr.</th>
                       <th className="py-2 px-3">Estudiante</th>
                       <th className="py-2 px-3">{levelMeta.unitSingular} / Div.</th>
+                      <th className="py-2 px-3">Turno</th>
                       <th className="py-2 px-3">Responsable</th>
                     </tr>
                   </thead>
@@ -497,7 +561,10 @@ export function ExcelExportView({
                           {e.studentLastName}, {e.studentFirstName}
                         </td>
                         <td className="py-2 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                          {e.courseName} {e.division} · {e.shift}
+                          {e.courseName} "{e.division}"
+                        </td>
+                        <td className="py-2 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {formatShiftLabel(e.shift)}
                         </td>
                         <td className="py-2 px-3 text-slate-600 dark:text-slate-400 truncate max-w-[140px]">
                           {e.createdByName || 'Secretaría'}

@@ -10,7 +10,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  formatShiftLabel,
   formatYearStatus,
+  getActiveInstitutionShifts,
   LEVEL_METADATA,
   TUCUMAN_ORIENTATIONS,
 } from '../lib/tucumanTemplates';
@@ -129,15 +131,21 @@ export function SettingsView({
     [sortedYears, configYearNum]
   );
 
+  const activeInstitutionShifts = useMemo(
+    () => getActiveInstitutionShifts(institution),
+    [institution]
+  );
+
   const offeringsForConfigYear = useMemo(
     () =>
       offerings
         .filter((o) => activeConfigYear && o.year === activeConfigYear.year)
-        .sort((a, b) =>
-          a.courseOrder !== b.courseOrder
-            ? a.courseOrder - b.courseOrder
-            : a.division.localeCompare(b.division, 'es')
-        ),
+        .sort((a, b) => {
+          if (a.courseOrder !== b.courseOrder) return a.courseOrder - b.courseOrder;
+          const divCmp = a.division.localeCompare(b.division, 'es');
+          if (divCmp !== 0) return divCmp;
+          return formatShiftLabel(a.shift).localeCompare(formatShiftLabel(b.shift), 'es');
+        }),
     [offerings, activeConfigYear]
   );
 
@@ -767,18 +775,24 @@ export function SettingsView({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Turno
+                    Turno *
                   </label>
                   <select
                     value={offShift}
                     onChange={(e) => setOffShift(e.target.value as SchoolShift)}
                     className={INPUT_CLASS}
                   >
-                    <option value="Mañana">Mañana</option>
-                    <option value="Tarde">Tarde</option>
-                    <option value="Vespertino">Vespertino</option>
-                    <option value="Noche">Noche</option>
-                    <option value="Jornada Completa">Jornada Completa</option>
+                    {activeInstitutionShifts.map((s) => (
+                      <option key={s.id} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                    {offShift &&
+                      !activeInstitutionShifts.some(
+                        (s) => s.name.toLowerCase() === offShift.trim().toLowerCase()
+                      ) && (
+                        <option value={offShift}>{offShift} (desactivado)</option>
+                      )}
                   </select>
                 </div>
                 <div>
@@ -858,8 +872,9 @@ export function SettingsView({
                         <th className="py-2.5 px-4">
                           {levelMeta.unitSingular} / {levelMeta.divisionLabel}
                         </th>
+                        <th className="py-2.5 px-4">Turno</th>
                         <th className="py-2.5 px-4">
-                          {levelMeta.orientationLabel} y Turno
+                          {levelMeta.orientationLabel}
                         </th>
                         <th className="py-2.5 px-4 text-right">Inscriptos / Cupo</th>
                         <th className="py-2.5 px-4 text-right">Acciones</th>
@@ -876,17 +891,20 @@ export function SettingsView({
                             }`}
                           >
                             <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                              {o.courseName} {o.division}
+                              {o.courseName} "{o.division}"
                               {!o.active && (
                                 <span className="ml-2 text-[11px] text-slate-500">(Inactiva)</span>
                               )}
+                            </td>
+                            <td className="py-2.5 px-4 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                              {formatShiftLabel(o.shift)}
                             </td>
                             <td className="py-2.5 px-4">
                               <div className="text-xs text-slate-800 dark:text-slate-200">
                                 {o.orientation}
                               </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {o.cycle} · Turno {o.shift}
+                                {o.cycle}
                               </div>
                             </td>
                             <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">

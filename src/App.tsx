@@ -1263,6 +1263,7 @@ function WorkspaceShell() {
                         extraNotes: activeInstitution.extraNotes,
                         active: activeInstitution.active,
                         templateConfig: activeInstitution.templateConfig,
+                        shiftsConfig: activeInstitution.shiftsConfig,
                       },
                       appUser
                     );
@@ -1469,6 +1470,7 @@ function WorkspaceShell() {
             appUser
           );
           await updateEnrollmentPlacement({
+            institution: activeInstitution,
             existing,
             offering,
             enrollmentInput,

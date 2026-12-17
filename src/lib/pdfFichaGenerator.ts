@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import type { Timestamp } from 'firebase/firestore';
 import {
   buildDefaultTemplateConfig,
+  formatShiftLabel,
   LEVEL_METADATA,
   type LevelStructureMeta,
 } from './tucumanTemplates';
@@ -287,7 +288,7 @@ export function resolveFichaData(params: {
     division: enrollment.division,
     cycle: enrollment.cycle,
     orientation: enrollment.orientation,
-    shift: enrollment.shift,
+    shift: formatShiftLabel(enrollment.shift),
     enrollmentType: enrollment.enrollmentType,
     status: enrollment.status,
     originSchool: (student?.originSchool || '').trim(),

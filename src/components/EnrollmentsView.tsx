@@ -13,7 +13,13 @@ import {
 } from 'lucide-react';
 import { exportEnrollmentsToExcel } from '../lib/excelExport';
 import { downloadBulkFichasZip } from '../lib/pdfFichaGenerator';
-import { LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  collectDistinctShifts,
+  formatShiftLabel,
+  LEVEL_METADATA,
+  UNSPECIFIED_SHIFT_FILTER_VALUE,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import type {
   AuditLogEntry,
   CourseOffering,
@@ -129,6 +135,11 @@ export function EnrollmentsView({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
   }, [yearOfferings, yearEnrollments]);
 
+  const shiftFilterData = useMemo(
+    () => collectDistinctShifts(institution, yearEnrollments),
+    [institution, yearEnrollments]
+  );
+
   const filteredEnrollments = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return yearEnrollments
@@ -136,7 +147,11 @@ export function EnrollmentsView({
         if (courseFilter !== 'all' && String(e.courseOrder) !== courseFilter) return false;
         if (divisionFilter !== 'all' && e.division !== divisionFilter) return false;
         if (orientationFilter !== 'all' && e.orientation !== orientationFilter) return false;
-        if (shiftFilter !== 'all' && e.shift !== shiftFilter) return false;
+        if (shiftFilter === UNSPECIFIED_SHIFT_FILTER_VALUE) {
+          if ((e.shift ?? '').trim() !== '') return false;
+        } else if (shiftFilter !== 'all') {
+          if ((e.shift ?? '').trim().toLowerCase() !== shiftFilter.toLowerCase()) return false;
+        }
         if (statusFilter !== 'all' && e.status !== statusFilter) return false;
         if (typeFilter !== 'all' && e.enrollmentType !== typeFilter) return false;
         if (q) {
@@ -375,17 +390,20 @@ export function EnrollmentsView({
           </select>
 
           <select
-            value={orientationFilter}
-            onChange={(e) => setOrientationFilter(e.target.value)}
-            aria-label={`Filtrar por ${levelMeta.orientationLabel}`}
+            value={shiftFilter}
+            onChange={(e) => setShiftFilter(e.target.value)}
+            aria-label="Filtrar por turno"
             className="md:col-span-2 px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0F3D6E]"
           >
-            <option value="all">Todas ({levelMeta.orientationLabel})</option>
-            {orientationOptions.map((ori) => (
-              <option key={ori} value={ori}>
-                {ori}
+            <option value="all">Todos los turnos</option>
+            {shiftFilterData.options.map((shiftName) => (
+              <option key={shiftName} value={shiftName}>
+                Turno {shiftName}
               </option>
             ))}
+            {shiftFilterData.hasUnspecified && (
+              <option value={UNSPECIFIED_SHIFT_FILTER_VALUE}>{UNSPECIFIED_SHIFT_LABEL}</option>
+            )}
           </select>
 
           <select
@@ -405,17 +423,17 @@ export function EnrollmentsView({
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <select
-              value={shiftFilter}
-              onChange={(e) => setShiftFilter(e.target.value)}
-              aria-label="Filtrar por turno"
+              value={orientationFilter}
+              onChange={(e) => setOrientationFilter(e.target.value)}
+              aria-label={`Filtrar por ${levelMeta.orientationLabel}`}
               className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-200"
             >
-              <option value="all">Turno: Todos</option>
-              <option value="Mañana">Turno Mañana</option>
-              <option value="Tarde">Turno Tarde</option>
-              <option value="Vespertino">Turno Vespertino</option>
-              <option value="Noche">Turno Noche</option>
-              <option value="Jornada Completa">Jornada Completa</option>
+              <option value="all">{levelMeta.orientationLabel}: Todas</option>
+              {orientationOptions.map((ori) => (
+                <option key={ori} value={ori}>
+                  {ori}
+                </option>
+              ))}
             </select>
 
             <select
@@ -506,6 +524,7 @@ export function EnrollmentsView({
                   <th className="py-2.5 px-3">
                     {levelMeta.unitSingular} y {levelMeta.divisionLabel}
                   </th>
+                  <th className="py-2.5 px-3">Turno</th>
                   <th className="py-2.5 px-3">Estado / Responsable</th>
                   <th className="py-2.5 px-3 text-right">Doc.</th>
                   <th className="py-2.5 px-4 text-right">Ficha PDF y Acciones</th>
@@ -558,11 +577,22 @@ export function EnrollmentsView({
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                          {enr.courseName} {enr.division}
+                          {enr.courseName} "{enr.division}"
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400">
-                          {enr.orientation} · {enr.shift}
+                          {enr.orientation}
                         </div>
+                      </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <span
+                          className={
+                            (enr.shift ?? '').trim()
+                              ? 'text-xs font-medium text-slate-800 dark:text-slate-200'
+                              : 'text-xs italic text-slate-400 dark:text-slate-500'
+                          }
+                        >
+                          {formatShiftLabel(enr.shift)}
+                        </span>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex items-center gap-1.5 text-xs">

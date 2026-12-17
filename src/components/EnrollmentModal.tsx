@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowRightLeft, Check, FileText, Lock, Search, X } from 'lucide-react';
 import { formatTimestampAr } from '../lib/pdfFichaGenerator';
-import { buildDefaultTemplateConfig, LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  buildDefaultTemplateConfig,
+  formatShiftLabel,
+  getActiveInstitutionShifts,
+  LEVEL_METADATA,
+} from '../lib/tucumanTemplates';
 import { loadInstitutionWorkspace } from '../services/schoolService';
 import {
   createEmptyExtendedInfo,
@@ -360,6 +365,7 @@ export function EnrollmentModal({
   );
   const [enrollmentForm, setEnrollmentForm] = useState<EnrollmentFormInput>({
     offeringId: '',
+    shift: '',
     enrollmentType: 'Ingresante',
     status: 'Confirmada',
     enrollmentDate: new Date().toISOString().slice(0, 10),
@@ -372,6 +378,9 @@ export function EnrollmentModal({
     isRepeater: false,
     observations: '',
   });
+  const [selectedCourseKey, setSelectedCourseKey] = useState<string>('');
+  const [selectedDivision, setSelectedDivision] = useState<string>('');
+  const [selectedShift, setSelectedShift] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -406,17 +415,78 @@ export function EnrollmentModal({
     [sortedYears, targetYearNum]
   );
 
-  const yearOfferings = useMemo(
-    () =>
-      offerings
-        .filter((o) => o.year === targetYearNum && o.active)
-        .sort((a, b) =>
-          a.courseOrder !== b.courseOrder
-            ? a.courseOrder - b.courseOrder
-            : a.division.localeCompare(b.division, 'es')
-        ),
-    [offerings, targetYearNum]
+  const activeInstitutionShifts = useMemo(
+    () => getActiveInstitutionShifts(institution),
+    [institution]
   );
+
+  const makeCourseKey = (courseOrder: number, courseName: string) =>
+    `${courseOrder}|${courseName.trim()}`;
+
+  const yearOfferings = useMemo(() => {
+    const activeForYear = offerings.filter((o) => o.year === targetYearNum && o.active);
+    if (
+      editingEnrollment &&
+      editingEnrollment.year === targetYearNum &&
+      !activeForYear.some((o) => o.id === editingEnrollment.offeringId)
+    ) {
+      const legacyOff = offerings.find((o) => o.id === editingEnrollment.offeringId);
+      if (legacyOff) {
+        activeForYear.push(legacyOff);
+      }
+    }
+    return activeForYear.sort((a, b) => {
+      if (a.courseOrder !== b.courseOrder) return a.courseOrder - b.courseOrder;
+      const divCmp = a.division.localeCompare(b.division, 'es');
+      if (divCmp !== 0) return divCmp;
+      return formatShiftLabel(a.shift).localeCompare(formatShiftLabel(b.shift), 'es');
+    });
+  }, [offerings, targetYearNum, editingEnrollment]);
+
+  const distinctCourses = useMemo(() => {
+    const map = new Map<string, { key: string; courseOrder: number; courseName: string }>();
+    for (const o of yearOfferings) {
+      const key = makeCourseKey(o.courseOrder, o.courseName);
+      if (!map.has(key)) {
+        map.set(key, { key, courseOrder: o.courseOrder, courseName: o.courseName });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.courseOrder !== b.courseOrder
+        ? a.courseOrder - b.courseOrder
+        : a.courseName.localeCompare(b.courseName, 'es')
+    );
+  }, [yearOfferings]);
+
+  const distinctDivisions = useMemo(() => {
+    const set = new Set<string>();
+    for (const o of yearOfferings) {
+      if (makeCourseKey(o.courseOrder, o.courseName) === selectedCourseKey) {
+        set.add(o.division);
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'es'));
+  }, [yearOfferings, selectedCourseKey]);
+
+  const offeringsForCourseAndDivision = useMemo(
+    () =>
+      yearOfferings.filter(
+        (o) =>
+          makeCourseKey(o.courseOrder, o.courseName) === selectedCourseKey &&
+          o.division === selectedDivision
+      ),
+    [yearOfferings, selectedCourseKey, selectedDivision]
+  );
+
+  const resolvedOffering = useMemo(() => {
+    const cleanShift = selectedShift.trim().toLowerCase();
+    if (!cleanShift) return null;
+    return (
+      offeringsForCourseAndDivision.find(
+        (o) => (o.shift ?? '').trim().toLowerCase() === cleanShift
+      ) || null
+    );
+  }, [offeringsForCourseAndDivision, selectedShift]);
 
   const selectedStudent = useMemo(
     () => students.find((s) => s.id === selectedStudentId) || null,
@@ -427,7 +497,10 @@ export function EnrollmentModal({
     if (editingEnrollment) return false;
     if (mode === 'reenroll' && selectedStudentId) {
       return enrollments.some(
-        (e) => e.studentId === selectedStudentId && e.year === targetYearNum
+        (e) =>
+          e.studentId === selectedStudentId &&
+          e.year === targetYearNum &&
+          e.status !== 'Baja'
       );
     }
     return false;
@@ -448,8 +521,14 @@ export function EnrollmentModal({
       setTargetYearNum(editingEnrollment.year);
       const stu = students.find((s) => s.id === editingEnrollment.studentId);
       setStudentForm(stu ? studentToForm(stu) : createEmptyStudentForm(institution.locality));
+      const existingShift = (editingEnrollment.shift ?? '').trim();
+      setSelectedCourseKey(makeCourseKey(editingEnrollment.courseOrder, editingEnrollment.courseName));
+      setSelectedDivision(editingEnrollment.division || '');
+      // Never auto-assign a shift if missing on an existing legacy record
+      setSelectedShift(existingShift);
       setEnrollmentForm({
         offeringId: editingEnrollment.offeringId,
+        shift: existingShift,
         enrollmentType: editingEnrollment.enrollmentType,
         status: editingEnrollment.status,
         enrollmentDate: editingEnrollment.enrollmentDate,
@@ -474,7 +553,7 @@ export function EnrollmentModal({
       const stuEnrs = enrollments
         .filter((e) => e.studentId === preselectedStudent.id)
         .sort((a, b) => b.year - a.year);
-      const enrolledYearsSet = new Set(stuEnrs.map((e) => e.year));
+      const enrolledYearsSet = new Set(stuEnrs.filter((e) => e.status !== 'Baja').map((e) => e.year));
       const latestEnr = stuEnrs[0];
       const suggestedYear =
         sortedYears.find((y) => latestEnr && y.year > latestEnr.year && !enrolledYearsSet.has(y.year))
@@ -490,7 +569,14 @@ export function EnrollmentModal({
         .sort((a, b) => a.courseOrder - b.courseOrder);
       const maxOrder = nextOfferings.reduce((acc, o) => Math.max(acc, o.courseOrder), 1);
       const suggestedCourseOrder = latestEnr ? Math.min(latestEnr.courseOrder + 1, maxOrder) : 1;
+      const latestShift = (latestEnr?.shift ?? '').trim();
       const matchedOff =
+        nextOfferings.find(
+          (o) =>
+            o.courseOrder === suggestedCourseOrder &&
+            (!latestEnr || o.division === latestEnr.division) &&
+            (!latestShift || o.shift.trim().toLowerCase() === latestShift.toLowerCase())
+        ) ||
         nextOfferings.find(
           (o) =>
             o.courseOrder === suggestedCourseOrder &&
@@ -499,8 +585,19 @@ export function EnrollmentModal({
         nextOfferings.find((o) => o.courseOrder === suggestedCourseOrder) ||
         nextOfferings[0];
 
+      setSelectedCourseKey(matchedOff ? makeCourseKey(matchedOff.courseOrder, matchedOff.courseName) : '');
+      setSelectedDivision(matchedOff?.division || '');
+      // Only carry over the student's prior explicit shift if it is active; never infer one if blank
+      const carryShift =
+        latestShift &&
+        activeInstitutionShifts.some((s) => s.name.trim().toLowerCase() === latestShift.toLowerCase())
+          ? latestShift
+          : '';
+      setSelectedShift(carryShift);
+
       setEnrollmentForm({
-        offeringId: matchedOff?.id || '',
+        offeringId: matchedOff && carryShift && matchedOff.shift.trim().toLowerCase() === carryShift.toLowerCase() ? matchedOff.id : '',
+        shift: carryShift,
         enrollmentType: 'Reinscripción',
         status: 'Confirmada',
         enrollmentDate: new Date().toISOString().slice(0, 10),
@@ -524,8 +621,14 @@ export function EnrollmentModal({
     const defaultOffs = offerings
       .filter((o) => o.year === defaultYear && o.active)
       .sort((a, b) => a.courseOrder - b.courseOrder);
+    const firstOff = defaultOffs[0];
+    setSelectedCourseKey(firstOff ? makeCourseKey(firstOff.courseOrder, firstOff.courseName) : '');
+    setSelectedDivision(firstOff?.division || '');
+    // Shift must always be selected independently by the user
+    setSelectedShift('');
     setEnrollmentForm({
-      offeringId: defaultOffs[0]?.id || '',
+      offeringId: '',
+      shift: '',
       enrollmentType: 'Ingresante',
       status: 'Confirmada',
       enrollmentDate: new Date().toISOString().slice(0, 10),
@@ -548,19 +651,41 @@ export function EnrollmentModal({
     sortedYears,
     students,
     institution.locality,
+    activeInstitutionShifts,
   ]);
 
+  // Keep course/division valid when changing academic year or course (without ever auto-assigning a shift)
   useEffect(() => {
-    if (!open || editingEnrollment) return;
-    if (yearOfferings.length === 0) {
-      setEnrollmentForm((prev) => ({ ...prev, offeringId: '' }));
+    if (!open) return;
+    if (distinctCourses.length === 0) {
+      if (selectedCourseKey !== '') setSelectedCourseKey('');
+      if (selectedDivision !== '') setSelectedDivision('');
       return;
     }
-    const stillValid = yearOfferings.some((o) => o.id === enrollmentForm.offeringId);
-    if (!stillValid) {
-      setEnrollmentForm((prev) => ({ ...prev, offeringId: yearOfferings[0].id }));
+    if (!distinctCourses.some((c) => c.key === selectedCourseKey)) {
+      const nextCourseKey = distinctCourses[0].key;
+      setSelectedCourseKey(nextCourseKey);
+      const nextDivs = yearOfferings
+        .filter((o) => makeCourseKey(o.courseOrder, o.courseName) === nextCourseKey)
+        .map((o) => o.division);
+      setSelectedDivision(nextDivs[0] || '');
+      return;
     }
-  }, [targetYearNum, yearOfferings, open, editingEnrollment, enrollmentForm.offeringId]);
+    if (distinctDivisions.length > 0 && !distinctDivisions.includes(selectedDivision)) {
+      setSelectedDivision(distinctDivisions[0]);
+    }
+  }, [open, distinctCourses, distinctDivisions, selectedCourseKey, selectedDivision, yearOfferings]);
+
+  // Sync resolved offeringId & shift into enrollmentForm
+  useEffect(() => {
+    if (!open) return;
+    setEnrollmentForm((prev) => {
+      const nextOfferingId = resolvedOffering?.id || '';
+      const nextShift = selectedShift;
+      if (prev.offeringId === nextOfferingId && prev.shift === nextShift) return prev;
+      return { ...prev, offeringId: nextOfferingId, shift: nextShift };
+    });
+  }, [open, resolvedOffering, selectedShift]);
 
   const matchingStudents = useMemo(() => {
     const q = studentQuery.trim().toLowerCase();
@@ -603,11 +728,29 @@ export function EnrollmentModal({
       .sort((a, b) => b.year - a.year)[0];
     const maxOrder = yearOfferings.reduce((acc, o) => Math.max(acc, o.courseOrder), 1);
     const nextOrder = latest ? Math.min(latest.courseOrder + 1, maxOrder) : 1;
+    const latestShift = (latest?.shift ?? '').trim();
     const matchedOff =
-      yearOfferings.find((o) => o.courseOrder === nextOrder) || yearOfferings[0];
+      yearOfferings.find(
+        (o) =>
+          o.courseOrder === nextOrder &&
+          (!latest || o.division === latest.division)
+      ) ||
+      yearOfferings.find((o) => o.courseOrder === nextOrder) ||
+      yearOfferings[0];
+
+    if (matchedOff) {
+      setSelectedCourseKey(makeCourseKey(matchedOff.courseOrder, matchedOff.courseName));
+      setSelectedDivision(matchedOff.division);
+    }
+    const carryShift =
+      latestShift &&
+      activeInstitutionShifts.some((s) => s.name.trim().toLowerCase() === latestShift.toLowerCase())
+        ? latestShift
+        : '';
+    setSelectedShift(carryShift);
     setEnrollmentForm((prev) => ({
       ...prev,
-      offeringId: matchedOff?.id || prev.offeringId,
+      shift: carryShift,
       enrollmentType: 'Reinscripción',
       docDni: true,
       docBirthCert: true,
@@ -672,26 +815,65 @@ export function EnrollmentModal({
     setFormError(null);
 
     if (!targetYearDoc) {
-      setFormError('Seleccioná un año calendario configurado.');
+      setFormError('Seleccioná un año de inscripción configurado.');
       return;
     }
 
-    const chosenOffering = offerings.find((o) => o.id === enrollmentForm.offeringId);
-    if (!chosenOffering) {
+    if (!selectedCourseKey || !selectedDivision) {
       setFormError(
-        `No hay ${levelMeta.unitSingular.toLowerCase()}/${levelMeta.divisionLabel.toLowerCase()} seleccionado para ${targetYearNum}.`
+        `Seleccioná ${levelMeta.unitSingular.toLowerCase()} y ${levelMeta.divisionLabel.toLowerCase()} para ${targetYearNum}.`
       );
       return;
     }
+
+    const cleanShift = selectedShift.trim();
+    if (!cleanShift) {
+      setFormError('Seleccioná un turno obligatorio antes de guardar la inscripción.');
+      return;
+    }
+
+    const shiftIsActiveInInst = activeInstitutionShifts.some(
+      (s) => s.name.trim().toLowerCase() === cleanShift.toLowerCase()
+    );
+    const isUnchangedLegacyShift =
+      Boolean(editingEnrollment?.shift) &&
+      editingEnrollment!.shift.trim().toLowerCase() === cleanShift.toLowerCase();
+
+    if (!shiftIsActiveInInst && !isUnchangedLegacyShift) {
+      setFormError(
+        `El turno «${cleanShift}» no se encuentra habilitado en la configuración de la institución.`
+      );
+      return;
+    }
+
+    if (!resolvedOffering) {
+      const configuredList = offeringsForCourseAndDivision
+        .map((o) => formatShiftLabel(o.shift))
+        .join(', ');
+      const selectedCourseName =
+        distinctCourses.find((c) => c.key === selectedCourseKey)?.courseName || '';
+      setFormError(
+        `No existe una oferta educativa activa para ${selectedCourseName} "${selectedDivision}" en el turno «${cleanShift}» para ${targetYearNum}.${
+          configuredList ? ` Turnos habilitados en oferta para esta división: ${configuredList}.` : ''
+        }`
+      );
+      return;
+    }
+
+    const finalEnrollmentInput: EnrollmentFormInput = {
+      ...enrollmentForm,
+      offeringId: resolvedOffering.id,
+      shift: resolvedOffering.shift,
+    };
 
     if (editingEnrollment) {
       setSubmitting(true);
       try {
         await onUpdateExisting({
           existing: editingEnrollment,
-          offering: chosenOffering,
+          offering: resolvedOffering,
           studentInput: studentForm,
-          enrollmentInput: enrollmentForm,
+          enrollmentInput: finalEnrollmentInput,
         });
         onClose();
       } catch (err) {
@@ -709,7 +891,7 @@ export function EnrollmentModal({
       }
       if (alreadyEnrolledInTargetYear) {
         setFormError(
-          `Este estudiante ya posee una inscripción registrada en el ciclo lectivo ${targetYearNum}.`
+          `Este estudiante ya posee una inscripción activa registrada en el ciclo lectivo ${targetYearNum}.`
         );
         return;
       }
@@ -741,15 +923,15 @@ export function EnrollmentModal({
           student: selectedStudent,
           updatedStudentInput: studentForm,
           academicYear: targetYearDoc,
-          offering: chosenOffering,
-          enrollmentInput: enrollmentForm,
+          offering: resolvedOffering,
+          enrollmentInput: finalEnrollmentInput,
         });
       } else {
         await onCreateNew({
           academicYear: targetYearDoc,
-          offering: chosenOffering,
+          offering: resolvedOffering,
           studentInput: studentForm,
-          enrollmentInput: enrollmentForm,
+          enrollmentInput: finalEnrollmentInput,
         });
       }
       onClose();
@@ -887,7 +1069,7 @@ export function EnrollmentModal({
                 >
                   {transferOfferingsForSelectedYear.map((o) => (
                     <option key={o.id} value={o.id}>
-                      {o.courseName} "{o.division}" ({o.shift})
+                      {o.courseName} "{o.division}" — Turno {formatShiftLabel(o.shift)}
                     </option>
                   ))}
                 </select>
@@ -1021,11 +1203,11 @@ export function EnrollmentModal({
                 </div>
               )}
 
-              {/* Academic placement */}
+              {/* Academic placement — independent Año, Nivel, Curso, División, Turno */}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
                 <div className="sm:col-span-3">
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Año calendario *
+                    Año de inscripción *
                   </label>
                   <select
                     value={targetYearNum}
@@ -1043,26 +1225,119 @@ export function EnrollmentModal({
 
                 <div className="sm:col-span-9">
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    {levelMeta.unitSingular}, {levelMeta.divisionLabel.toLowerCase()} y{' '}
-                    {levelMeta.orientationLabel.toLowerCase()} ({targetYearNum}) *
+                    Nivel educativo
+                  </label>
+                  <input
+                    type="text"
+                    readOnly
+                    value={institution.educationLevel}
+                    className={`${INPUT_CLASS} bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 cursor-default`}
+                  />
+                </div>
+
+                <div className="sm:col-span-5">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    {levelMeta.unitSingular} *
                   </label>
                   <select
-                    value={enrollmentForm.offeringId}
-                    onChange={(e) =>
-                      setEnrollmentForm((prev) => ({ ...prev, offeringId: e.target.value }))
-                    }
+                    required
+                    value={selectedCourseKey}
+                    onChange={(e) => setSelectedCourseKey(e.target.value)}
                     className={INPUT_CLASS}
                   >
-                    {yearOfferings.length === 0 ? (
+                    {distinctCourses.length === 0 ? (
                       <option value="">Sin oferta configurada para {targetYearNum}</option>
                     ) : (
-                      yearOfferings.map((o) => (
-                        <option key={o.id} value={o.id}>
-                          {o.courseName} "{o.division}" — {o.orientation} ({o.shift})
+                      distinctCourses.map((c) => (
+                        <option key={c.key} value={c.key}>
+                          {c.courseName}
                         </option>
                       ))
                     )}
                   </select>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    {levelMeta.divisionLabel} *
+                  </label>
+                  <select
+                    required
+                    value={selectedDivision}
+                    disabled={distinctDivisions.length === 0}
+                    onChange={(e) => setSelectedDivision(e.target.value)}
+                    className={`${INPUT_CLASS} disabled:opacity-60`}
+                  >
+                    {distinctDivisions.length === 0 ? (
+                      <option value="">—</option>
+                    ) : (
+                      distinctDivisions.map((div) => (
+                        <option key={div} value={div}>
+                          {div}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Turno *
+                  </label>
+                  <select
+                    required
+                    value={selectedShift}
+                    onChange={(e) => setSelectedShift(e.target.value)}
+                    className={INPUT_CLASS}
+                  >
+                    <option value="">
+                      {editingEnrollment && !(editingEnrollment.shift || '').trim()
+                        ? 'Sin especificar — seleccionar turno...'
+                        : 'Seleccionar turno...'}
+                    </option>
+                    {activeInstitutionShifts.map((s) => (
+                      <option key={s.id} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                    {selectedShift &&
+                      !activeInstitutionShifts.some(
+                        (s) => s.name.trim().toLowerCase() === selectedShift.trim().toLowerCase()
+                      ) && (
+                        <option value={selectedShift}>{selectedShift} (histórico)</option>
+                      )}
+                  </select>
+                </div>
+
+                {/* Offering orientation & availability feedback */}
+                <div className="sm:col-span-12 -mt-1">
+                  {resolvedOffering ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {levelMeta.orientationLabel}:{' '}
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        {resolvedOffering.orientation}
+                      </span>{' '}
+                      · {resolvedOffering.cycle} · Cupo estimado: {resolvedOffering.capacity}
+                    </p>
+                  ) : selectedShift ? (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
+                      No hay una oferta educativa activa para esta división en turno «{selectedShift}» ({targetYearNum}).
+                      {offeringsForCourseAndDivision.length > 0 && (
+                        <>
+                          {' '}
+                          Turnos configurados en oferta:{' '}
+                          {offeringsForCourseAndDivision.map((o) => formatShiftLabel(o.shift)).join(', ')}.
+                        </>
+                      )}
+                    </p>
+                  ) : offeringsForCourseAndDivision.length > 0 ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Turnos habilitados en oferta para esta división:{' '}
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        {offeringsForCourseAndDivision.map((o) => formatShiftLabel(o.shift)).join(', ')}
+                      </span>
+                    </p>
+                  ) : null}
                 </div>
 
                 <div className={templateConfig.showRepeaterField ? 'sm:col-span-3' : 'sm:col-span-4'}>

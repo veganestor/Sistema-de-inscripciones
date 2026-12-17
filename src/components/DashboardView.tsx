@@ -18,7 +18,13 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { formatYearStatus, LEVEL_METADATA } from '../lib/tucumanTemplates';
+import {
+  formatShiftLabel,
+  formatYearStatus,
+  getInstitutionShifts,
+  LEVEL_METADATA,
+  UNSPECIFIED_SHIFT_LABEL,
+} from '../lib/tucumanTemplates';
 import type {
   AcademicYear,
   AppSection,
@@ -80,11 +86,12 @@ export function DashboardView({
     () =>
       offerings
         .filter((o) => o.year === selectedYear && o.active)
-        .sort((a, b) =>
-          a.courseOrder !== b.courseOrder
-            ? a.courseOrder - b.courseOrder
-            : a.division.localeCompare(b.division, 'es')
-        ),
+        .sort((a, b) => {
+          if (a.courseOrder !== b.courseOrder) return a.courseOrder - b.courseOrder;
+          const divCmp = a.division.localeCompare(b.division, 'es');
+          if (divCmp !== 0) return divCmp;
+          return formatShiftLabel(a.shift).localeCompare(formatShiftLabel(b.shift), 'es');
+        }),
     [offerings, selectedYear]
   );
 
@@ -131,6 +138,42 @@ export function DashboardView({
       };
     });
   }, [yearOfferings, yearEnrollments]);
+
+  const shiftBreakdown = useMemo(() => {
+    const counts = new Map<string, { total: number; confirmed: number }>();
+    const configured = getInstitutionShifts(institution);
+    for (const s of configured) {
+      if (s.active) {
+        counts.set(s.name, { total: 0, confirmed: 0 });
+      }
+    }
+    for (const e of yearEnrollments) {
+      const label = formatShiftLabel(e.shift);
+      const curr = counts.get(label) || { total: 0, confirmed: 0 };
+      curr.total += 1;
+      if (e.status === 'Confirmada') curr.confirmed += 1;
+      counts.set(label, curr);
+    }
+
+    const totalYear = yearEnrollments.length;
+    const entries = Array.from(counts.entries()).map(([shift, stats]) => ({
+      shift,
+      total: stats.total,
+      confirmed: stats.confirmed,
+      pct: totalYear > 0 ? Math.round((stats.total / totalYear) * 100) : 0,
+    }));
+
+    return entries.sort((a, b) => {
+      if (a.shift === UNSPECIFIED_SHIFT_LABEL) return 1;
+      if (b.shift === UNSPECIFIED_SHIFT_LABEL) return -1;
+      const idxA = configured.findIndex((c) => c.name.toLowerCase() === a.shift.toLowerCase());
+      const idxB = configured.findIndex((c) => c.name.toLowerCase() === b.shift.toLowerCase());
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.shift.localeCompare(b.shift, 'es');
+    });
+  }, [institution, yearEnrollments]);
 
   const multiYearChartData = useMemo(() => {
     const sortedYears = [...academicYears].sort((a, b) => a.year - b.year);
@@ -360,6 +403,50 @@ export function DashboardView({
         </div>
       </div>
 
+      {/* Shift Distribution Strip */}
+      {shiftBreakdown.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+              Distribución por turno — Ciclo {selectedYear}
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              {yearEnrollments.length} inscripciones totales
+            </span>
+          </div>
+          <div
+            className={`grid grid-cols-1 sm:grid-cols-2 ${
+              shiftBreakdown.length === 3
+                ? 'lg:grid-cols-3'
+                : shiftBreakdown.length >= 4
+                  ? 'lg:grid-cols-4'
+                  : ''
+            } divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800`}
+          >
+            {shiftBreakdown.map((item) => (
+              <div key={item.shift} className="px-5 py-3.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate">
+                    {item.shift === UNSPECIFIED_SHIFT_LABEL ? item.shift : `Turno ${item.shift}`}
+                  </span>
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {item.pct}%
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                    {item.total}
+                  </span>
+                  <span className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {item.confirmed} conf.
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Empty-State Action Banner */}
       {enrollments.length === 0 && permissions.canCreateEnrollments && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -457,7 +544,7 @@ export function DashboardView({
                       className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                        {offering.courseName} {offering.division}
+                        {offering.courseName} "{offering.division}"
                       </td>
                       <td className="py-2.5 px-4">
                         <div className="text-xs text-slate-800 dark:text-slate-200">
@@ -467,8 +554,8 @@ export function DashboardView({
                           {offering.cycle}
                         </div>
                       </td>
-                      <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                        {offering.shift}
+                      <td className="py-2.5 px-4 text-xs font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {formatShiftLabel(offering.shift)}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                         <span className="font-semibold text-slate-900 dark:text-slate-100">

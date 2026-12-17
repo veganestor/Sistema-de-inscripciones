@@ -133,3 +133,78 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     expected: 'PERMISSION_DENIED',
   },
 ];
+
+export interface EnrollmentAccessTestCase {
+  id: string;
+  description: string;
+  actor: { uid: string; email: string; email_verified: boolean; role: string; institutionId: string; status: 'active' | 'inactive' };
+  operation: 'create' | 'update' | 'list';
+  path: string;
+  targetInstitutionId: string;
+  year: number;
+  expected: 'ALLOW' | 'PERMISSION_DENIED';
+}
+
+export const ENROLLMENT_PERMISSION_TESTS: EnrollmentAccessTestCase[] = [
+  {
+    id: 'ENR-01',
+    description: 'General Admin registers a new student and enrollment in 2027 with immutable creator traceability',
+    actor: { uid: '16nPKv9abvh1ff7aDt8mucDwmY62', email: 'escuelasecundarialosbulacio@gmail.com', email_verified: true, role: 'ADMINISTRADOR_GENERAL', institutionId: 'inst_los_bulacio', status: 'active' },
+    operation: 'create',
+    path: '/enrollments/stu_8016582c8e074761_2027',
+    targetInstitutionId: 'inst_los_bulacio',
+    year: 2027,
+    expected: 'ALLOW',
+  },
+  {
+    id: 'ENR-02',
+    description: 'Institutional Admin creates and updates enrollments in their own institution across multi-year cycles (2028)',
+    actor: { uid: 'admin_inst_a', email: 'dir@inst_a.edu.ar', email_verified: true, role: 'ADMINISTRADOR_INSTITUCIONAL', institutionId: 'inst_A', status: 'active' },
+    operation: 'create',
+    path: '/enrollments/stu_001_2028',
+    targetInstitutionId: 'inst_A',
+    year: 2028,
+    expected: 'ALLOW',
+  },
+  {
+    id: 'ENR-03',
+    description: 'Authorized Administrative Staff registers and edits enrollments in their assigned institution',
+    actor: { uid: 'staff_a', email: 'secretaria@inst_a.edu.ar', email_verified: true, role: 'PERSONAL_ADMINISTRATIVO', institutionId: 'inst_A', status: 'active' },
+    operation: 'update',
+    path: '/enrollments/stu_001_2027',
+    targetInstitutionId: 'inst_A',
+    year: 2027,
+    expected: 'ALLOW',
+  },
+  {
+    id: 'ENR-04',
+    description: 'Read-only CONSULTA user is denied enrollment creation even in their own institution',
+    actor: { uid: 'consulta_a', email: 'consulta@inst_a.edu.ar', email_verified: true, role: 'CONSULTA', institutionId: 'inst_A', status: 'active' },
+    operation: 'create',
+    path: '/enrollments/stu_002_2027',
+    targetInstitutionId: 'inst_A',
+    year: 2027,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'ENR-05',
+    description: 'Inactive user account is denied enrollment writes',
+    actor: { uid: 'inactive_a', email: 'baja@inst_a.edu.ar', email_verified: true, role: 'PERSONAL_ADMINISTRATIVO', institutionId: 'inst_A', status: 'inactive' },
+    operation: 'create',
+    path: '/enrollments/stu_003_2027',
+    targetInstitutionId: 'inst_A',
+    year: 2027,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'ENR-06',
+    description: 'Institutional Admin of inst_A is denied creating enrollments in inst_B',
+    actor: { uid: 'admin_inst_a', email: 'dir@inst_a.edu.ar', email_verified: true, role: 'ADMINISTRADOR_INSTITUCIONAL', institutionId: 'inst_A', status: 'active' },
+    operation: 'create',
+    path: '/enrollments/stu_cross_2027',
+    targetInstitutionId: 'inst_B',
+    year: 2027,
+    expected: 'PERMISSION_DENIED',
+  },
+];
+

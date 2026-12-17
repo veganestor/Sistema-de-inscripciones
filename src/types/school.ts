@@ -1,7 +1,7 @@
 import type { Timestamp } from 'firebase/firestore';
 
 export type YearStatus = 'planificacion' | 'abierto' | 'cerrado';
-export type SchoolShift = 'Mañana' | 'Tarde' | 'Vespertino' | 'Noche' | 'Jornada Completa';
+export type SchoolShift = string;
 export type EnrollmentType = 'Ingresante' | 'Reinscripción' | 'Pase' | 'Repitente';
 export type EnrollmentStatus = 'Confirmada' | 'Pendiente' | 'Baja' | 'Egresado';
 export type YesNoUnknown = 'si' | 'no' | '';
@@ -80,6 +80,7 @@ export const FIELD_LIMITS = {
   division: 30,
   cycle: 80,
   orientation: 140,
+  shift: 50,
   permanentCode: 32,
   enrollmentNumber: 40,
   dni: 20,
@@ -180,6 +181,12 @@ export interface InstitutionTemplateConfig {
   customFields: TemplateCustomField[];
 }
 
+export interface InstitutionShiftOption {
+  id: string;
+  name: string;
+  active: boolean;
+}
+
 export interface Institution {
   id: string;
   officialName: string;
@@ -202,6 +209,7 @@ export interface Institution {
   extraNotes: string;
   active: boolean;
   templateConfig: InstitutionTemplateConfig;
+  shiftsConfig?: InstitutionShiftOption[];
   createdByUid: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
@@ -407,6 +415,7 @@ export type StudentFormInput = Omit<
 
 export interface EnrollmentFormInput {
   offeringId: string;
+  shift: SchoolShift;
   enrollmentType: EnrollmentType;
   status: EnrollmentStatus;
   enrollmentDate: string;

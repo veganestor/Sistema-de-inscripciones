@@ -2,6 +2,7 @@ import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Building2,
   Check,
+  Clock,
   FileText,
   Plus,
   Save,
@@ -11,18 +12,21 @@ import {
 import {
   buildDefaultTemplateConfig,
   EDUCATION_LEVELS,
+  getInstitutionShifts,
   MODALITIES_LIST,
   processUploadedLogoFile,
   TUCUMAN_DEPARTMENTS,
 } from '../lib/tucumanTemplates';
 import { updateInstitution } from '../services/schoolService';
-import type {
-  AppUser,
-  EducationLevel,
-  Institution,
-  InstitutionTemplateConfig,
-  TemplateCustomField,
-  TemplateKey,
+import {
+  FIELD_LIMITS,
+  type AppUser,
+  type EducationLevel,
+  type Institution,
+  type InstitutionShiftOption,
+  type InstitutionTemplateConfig,
+  type TemplateCustomField,
+  type TemplateKey,
 } from '../types/school';
 
 interface InstitutionsViewProps {
@@ -72,6 +76,10 @@ export function InstitutionsView({
   const [templateConfig, setTemplateConfig] = useState<InstitutionTemplateConfig>(
     target.templateConfig || buildDefaultTemplateConfig(target.educationLevel)
   );
+  const [shiftsConfig, setShiftsConfig] = useState<InstitutionShiftOption[]>(() =>
+    getInstitutionShifts(target)
+  );
+  const [newShiftName, setNewShiftName] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -97,6 +105,8 @@ export function InstitutionsView({
     setExtraNotes(inst.extraNotes);
     setActive(inst.active);
     setTemplateConfig(inst.templateConfig || buildDefaultTemplateConfig(inst.educationLevel));
+    setShiftsConfig(getInstitutionShifts(inst));
+    setNewShiftName('');
   }, [editingId, institutions, activeInstitution]);
 
   const handleLogoFile = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -152,9 +162,70 @@ export function InstitutionsView({
     }));
   };
 
+  const handleAddShift = () => {
+    const clean = newShiftName.trim().slice(0, FIELD_LIMITS.shift);
+    if (!clean) return;
+    if (shiftsConfig.length >= 12) {
+      setError('Se admite un máximo de 12 turnos configurados por institución.');
+      return;
+    }
+    if (shiftsConfig.some((s) => s.name.trim().toLowerCase() === clean.toLowerCase())) {
+      setError(`Ya existe un turno denominado «${clean}».`);
+      return;
+    }
+    const id =
+      clean
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '_')
+        .slice(0, 32) || `turno_${Date.now().toString(36)}`;
+    setError(null);
+    setShiftsConfig((prev) => [...prev, { id: `${id}_${Date.now().toString(36).slice(-3)}`, name: clean, active: true }]);
+    setNewShiftName('');
+  };
+
+  const handleRenameShift = (idx: number, nextName: string) => {
+    setShiftsConfig((prev) =>
+      prev.map((s, i) => (i === idx ? { ...s, name: nextName.slice(0, FIELD_LIMITS.shift) } : s))
+    );
+  };
+
+  const handleToggleShiftActive = (idx: number) => {
+    setShiftsConfig((prev) => {
+      const targetShift = prev[idx];
+      if (!targetShift) return prev;
+      const activeCount = prev.filter((s) => s.active).length;
+      if (targetShift.active && activeCount <= 1) {
+        setError('Debe permanecer al menos un turno activo en la institución.');
+        return prev;
+      }
+      setError(null);
+      return prev.map((s, i) => (i === idx ? { ...s, active: !s.active } : s));
+    });
+  };
+
+  const handleRemoveShift = (idx: number) => {
+    setShiftsConfig((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((_, i) => i !== idx);
+      if (!next.some((s) => s.active)) {
+        next[0] = { ...next[0], active: true };
+      }
+      return next;
+    });
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!canEdit) return;
+    const validShifts = shiftsConfig
+      .map((s) => ({ ...s, name: s.name.trim() }))
+      .filter((s) => s.name.length > 0);
+    if (validShifts.length === 0 || !validShifts.some((s) => s.active)) {
+      setError('Configurá al menos un turno activo antes de guardar.');
+      return;
+    }
     setSaving(true);
     setError(null);
     setFeedback(null);
@@ -180,11 +251,12 @@ export function InstitutionsView({
           extraNotes,
           active,
           templateConfig,
+          shiftsConfig: validShifts,
         },
         actor
       );
       await onRefresh();
-      setFeedback('Perfil institucional y plantilla guardados correctamente.');
+      setFeedback('Perfil institucional, turnos y plantilla guardados correctamente.');
       window.setTimeout(() => setFeedback(null), 4000);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudieron guardar los cambios.');
@@ -580,6 +652,102 @@ export function InstitutionsView({
               />
             </div>
           </div>
+        </div>
+
+        {/* Institutional Shifts Configuration */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
+            <div className="flex items-center gap-2.5">
+              <Clock className="w-5 h-5 text-[#0F3D6E] dark:text-sky-400" />
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Turnos de la Institución ({shiftsConfig.filter((s) => s.active).length} activos)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Administrá los turnos disponibles para la oferta educativa y la selección independiente en las inscripciones.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {shiftsConfig.map((shiftOpt, idx) => {
+              const activeCount = shiftsConfig.filter((s) => s.active).length;
+              const isOnlyActive = shiftOpt.active && activeCount <= 1;
+              return (
+                <div
+                  key={shiftOpt.id}
+                  className="flex flex-wrap items-center gap-2.5 p-2.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30"
+                >
+                  <input
+                    type="text"
+                    disabled={!canEdit}
+                    maxLength={FIELD_LIMITS.shift}
+                    value={shiftOpt.name}
+                    onChange={(e) => handleRenameShift(idx, e.target.value)}
+                    placeholder="Nombre del turno"
+                    className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                  />
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none px-2">
+                    <input
+                      type="checkbox"
+                      disabled={!canEdit || isOnlyActive}
+                      checked={shiftOpt.active}
+                      onChange={() => handleToggleShiftActive(idx)}
+                      className="rounded border-slate-300 dark:border-slate-600"
+                    />
+                    <span className={shiftOpt.active ? 'font-medium text-emerald-700 dark:text-emerald-400' : 'text-slate-400'}>
+                      {shiftOpt.active ? 'Activo' : 'Desactivado'}
+                    </span>
+                  </label>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      disabled={shiftsConfig.length <= 1}
+                      onClick={() => handleRemoveShift(idx)}
+                      className="p-1.5 text-slate-400 hover:text-rose-600 disabled:opacity-30 disabled:cursor-not-allowed"
+                      title={
+                        shiftsConfig.length <= 1
+                          ? 'Debe existir al menos un turno configurado'
+                          : 'Quitar turno de la lista'
+                      }
+                      aria-label={`Eliminar turno ${shiftOpt.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <input
+                type="text"
+                maxLength={FIELD_LIMITS.shift}
+                value={newShiftName}
+                onChange={(e) => setNewShiftName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddShift();
+                  }
+                }}
+                placeholder="Agregar nuevo turno (ej. Jornada Completa, Contraturno...)"
+                className="flex-1 min-w-[220px] px-3 py-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={handleAddShift}
+                disabled={!newShiftName.trim() || shiftsConfig.length >= 12}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F3D6E] dark:text-sky-400 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Agregar turno
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Per-Institution Form & PDF Template Configurator */}

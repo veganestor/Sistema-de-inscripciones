@@ -56,7 +56,7 @@ const STEPS = [
   { id: 7, label: 'Ciclo Inicial', icon: Calendar },
 ];
 
-const SHIFTS: SchoolShift[] = ['Mañana', 'Tarde', 'Vespertino', 'Noche', 'Jornada Completa'];
+const SHIFTS: SchoolShift[] = ['Mañana', 'Tarde', 'Vespertino', 'Noche'];
 
 export function SetupWizard({
   actor,
