@@ -1,6 +1,5 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
-import type { Timestamp } from 'firebase/firestore';
 import {
   buildDefaultTemplateConfig,
   formatShiftLabel,
@@ -15,6 +14,7 @@ import {
   type InstitutionTemplateConfig,
   type ParentInfo,
   type Student,
+  type TimestampLike,
   type YesNoUnknown,
 } from '../types/school';
 
@@ -120,9 +120,18 @@ export function formatIsoDateAr(iso?: string): string {
   return `${match[3]}/${match[2]}/${match[1]}`;
 }
 
-export function formatTimestampAr(ts?: Timestamp | null): string {
-  if (!ts || typeof ts.toDate !== 'function') return '';
-  const d = ts.toDate();
+export function formatTimestampAr(ts?: TimestampLike | Date): string {
+  if (!ts) return '';
+  let d: Date | null = null;
+  if (ts instanceof Date) {
+    d = ts;
+  } else if (typeof ts === 'string') {
+    const parsed = new Date(ts);
+    if (!Number.isNaN(parsed.getTime())) d = parsed;
+  } else if (typeof (ts as { toDate?: () => Date }).toDate === 'function') {
+    d = (ts as { toDate: () => Date }).toDate();
+  }
+  if (!d || Number.isNaN(d.getTime())) return '';
   const dd = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const yyyy = d.getFullYear();
@@ -173,7 +182,7 @@ export function buildFichaFileName(enrollment: Enrollment, student?: Student): s
 }
 
 /**
- * Always resolves live data directly from Firestore Student + Enrollment + Institution
+ * Always resolves live data directly from SQLite Student + Enrollment + Institution
  * so any update immediately reflects in the next generated PDF. Never invents data.
  */
 export function resolveFichaData(params: {

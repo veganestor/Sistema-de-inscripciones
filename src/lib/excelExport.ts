@@ -1,7 +1,6 @@
 import * as XLSX from 'xlsx';
-import type { Timestamp } from 'firebase/firestore';
 import { formatRoleLabel, formatShiftLabel } from './tucumanTemplates';
-import type { AuditLogEntry, Enrollment, Institution, Student } from '../types/school';
+import type { AuditLogEntry, Enrollment, Institution, Student, TimestampLike } from '../types/school';
 
 export type ExportScope =
   | 'all_years'
@@ -11,9 +10,18 @@ export type ExportScope =
   | 'division_of_year'
   | 'student_history';
 
-function formatTimestampExcel(ts?: Timestamp | null): string {
-  if (!ts || typeof ts.toDate !== 'function') return '';
-  const d = ts.toDate();
+function formatTimestampExcel(ts?: TimestampLike | Date): string {
+  if (!ts) return '';
+  let d: Date | null = null;
+  if (ts instanceof Date) {
+    d = ts;
+  } else if (typeof ts === 'string') {
+    const parsed = new Date(ts);
+    if (!Number.isNaN(parsed.getTime())) d = parsed;
+  } else if (typeof (ts as { toDate?: () => Date }).toDate === 'function') {
+    d = (ts as { toDate: () => Date }).toDate();
+  }
+  if (!d || Number.isNaN(d.getTime())) return '';
   const dd = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const yyyy = d.getFullYear();

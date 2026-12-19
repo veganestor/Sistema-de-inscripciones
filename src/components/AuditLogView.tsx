@@ -23,6 +23,8 @@ const ACTION_LABELS: Record<AuditActionType, string> = {
   GESTION_USUARIOS: 'Gestión de usuarios',
   GESTION_INSTITUCION: 'Gestión institucional',
   GESTION_CONTENIDOS: 'Contenidos y asistente',
+  AUTENTICACION: 'Inicio / Cierre de sesión y claves',
+  RESPALDO: 'Copias de seguridad y restauración',
 };
 
 export function AuditLogView({ auditLogs, institution, onAuditExported }: AuditLogViewProps) {
@@ -91,7 +93,7 @@ export function AuditLogView({ auditLogs, institution, onAuditExported }: AuditL
       <div className="p-3.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg flex items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
         <Lock className="w-4 h-4 text-[#0F3D6E] dark:text-sky-400 shrink-0" />
         <span>
-          <strong>Registro de solo lectura:</strong> Los eventos de auditoría se graban automáticamente en la base de datos y están protegidos por reglas de seguridad que impiden su edición o eliminación por cualquier usuario.
+          <strong>Registro de solo lectura:</strong> Los eventos de auditoría se graban automáticamente en la base de datos SQLite local y están protegidos mediante disparadores de base de datos que impiden su edición o eliminación por cualquier usuario.
         </span>
       </div>
 

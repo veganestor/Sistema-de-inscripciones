@@ -1,5 +1,4 @@
-import type { Timestamp } from 'firebase/firestore';
-import type { AppSection, EducationLevel, UserPermissions, UserRole } from './school';
+import type { AppSection, EducationLevel, TimestampLike, UserPermissions, UserRole } from './school';
 
 export const ASSISTANT_AVATAR_PATH = '/assets/aistudio/funko_pop_Nestor_ff5ac440.jpeg';
 export const DEFAULT_ASSISTANT_NAME = 'Asistente Virtual';
@@ -37,7 +36,7 @@ export interface PlatformAssistantConfig {
   enableContextualHelp: boolean;
   updatedByUid: string;
   updatedByName: string;
-  updatedAt?: Timestamp | null;
+  updatedAt?: TimestampLike;
 }
 
 export interface HelpContentItem {
@@ -69,8 +68,8 @@ export interface HelpContentItem {
   updatedByUid: string;
   updatedByName: string;
   updatedAtIso?: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export type TutorialProgressStatus = 'pending' | 'in_progress' | 'completed';
@@ -83,8 +82,8 @@ export interface TutorialProgressRecord {
   status: TutorialProgressStatus;
   completedSteps: number;
   totalSteps: number;
-  completedAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  completedAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface SectionContextHelp {
@@ -133,6 +132,7 @@ export interface AssistantChatMessage {
     tourId?: string;
   }>;
   sources?: string[];
+  responseMode?: 'gemini_ai' | 'offline_kb';
   error?: boolean;
 }
 
@@ -185,6 +185,7 @@ export interface AssistantChatResponse {
   }>;
   matchedSources: string[];
   actionCapabilityMode: 'informational_only';
+  responseMode?: 'gemini_ai' | 'offline_kb';
 }
 
 export const ASSISTANT_FIELD_LIMITS = {

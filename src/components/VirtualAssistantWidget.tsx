@@ -249,6 +249,7 @@ export function VirtualAssistantWidget({
         suggestedQuestions: res.suggestedQuestions,
         relatedTutorials: res.relatedTutorials,
         sources: res.matchedSources,
+        responseMode: res.responseMode,
       };
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err) {

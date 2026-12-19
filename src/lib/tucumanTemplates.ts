@@ -591,7 +591,7 @@ export function formatCourseLabel(courseName: string, division: string): string 
 /**
  * Safely validates and normalizes an uploaded PNG, JPG, or SVG institutional logo
  * into a compact, XSS-free PNG data URL (max 256x256, <= 180KB) suitable for
- * Firestore persistence, HTML <img>, and jsPDF addImage().
+ * SQLite persistence, HTML <img>, and jsPDF addImage().
  */
 export async function processUploadedLogoFile(file: File): Promise<string> {
   const allowedMimes = ['image/png', 'image/jpeg', 'image/jpg', 'image/svg+xml'];

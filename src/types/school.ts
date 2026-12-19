@@ -1,5 +1,4 @@
-import type { Timestamp } from 'firebase/firestore';
-import type { RecordSyncStatus } from './offline';
+export type TimestampLike = string | null;
 
 export type YearStatus = 'planificacion' | 'abierto' | 'cerrado';
 export type SchoolShift = string;
@@ -47,7 +46,9 @@ export type AuditActionType =
   | 'CONFIGURACION'
   | 'GESTION_USUARIOS'
   | 'GESTION_INSTITUCION'
-  | 'GESTION_CONTENIDOS';
+  | 'GESTION_CONTENIDOS'
+  | 'AUTENTICACION'
+  | 'RESPALDO';
 
 export type ModificationType =
   | 'Creación'
@@ -58,7 +59,7 @@ export type ModificationType =
   | 'Cambio de institución';
 
 /**
- * Verbatim validation boundaries synchronized with firebase-blueprint.json and firestore.rules
+ * Validation boundaries synchronized with the local SQLite database schema and Express API.
  */
 export const FIELD_LIMITS = {
   id: 128,
@@ -144,8 +145,10 @@ export interface AppUser {
   role: UserRole;
   status: AccountStatus;
   permissions: UserPermissions;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  mustChangePassword?: boolean;
+  lastLoginAt?: string | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface UserInvite {
@@ -161,8 +164,8 @@ export interface UserInvite {
   invitedByUid: string;
   invitedByName: string;
   claimedByUid?: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface TemplateCustomField {
@@ -212,8 +215,8 @@ export interface Institution {
   templateConfig: InstitutionTemplateConfig;
   shiftsConfig?: InstitutionShiftOption[];
   createdByUid: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface ParentInfo {
@@ -282,8 +285,8 @@ export interface AcademicYear {
   label: string;
   status: YearStatus;
   notes: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface CourseOffering {
@@ -300,8 +303,8 @@ export interface CourseOffering {
   shift: SchoolShift;
   capacity: number;
   active: boolean;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface Student {
@@ -332,12 +335,8 @@ export interface Student {
   createdByName?: string;
   updatedByUid?: string;
   updatedByName?: string;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
-  // Local-only offline synchronization metadata (NEVER written to Firestore)
-  syncStatus?: RecordSyncStatus;
-  syncError?: string;
-  pendingOperationId?: string;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface Enrollment {
@@ -383,12 +382,8 @@ export interface Enrollment {
   updatedByUid?: string;
   updatedByName?: string;
   lastModificationType?: ModificationType;
-  createdAt?: Timestamp | null;
-  updatedAt?: Timestamp | null;
-  // Local-only offline synchronization metadata (NEVER written to Firestore)
-  syncStatus?: RecordSyncStatus;
-  syncError?: string;
-  pendingOperationId?: string;
+  createdAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface AuditLogEntry {
@@ -403,7 +398,7 @@ export interface AuditLogEntry {
   actorName: string;
   actorEmail: string;
   actorRole: UserRole;
-  createdAt?: Timestamp | null;
+  createdAt?: TimestampLike;
 }
 
 export type StudentFormInput = Omit<
@@ -418,9 +413,6 @@ export type StudentFormInput = Omit<
   | 'updatedByName'
   | 'createdAt'
   | 'updatedAt'
-  | 'syncStatus'
-  | 'syncError'
-  | 'pendingOperationId'
 > & {
   extendedInfo: StudentExtendedInfo;
 };

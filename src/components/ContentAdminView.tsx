@@ -81,12 +81,22 @@ const ALL_MODULES: HelpModuleId[] = [
 ];
 
 function formatDateLabel(item: HelpContentItem): string {
-  if (item.updatedAt && typeof item.updatedAt.toDate === 'function') {
-    return item.updatedAt.toDate().toLocaleDateString('es-AR', {
-      day: '2-digit',
-      month: '2-digit',
-      year: 'numeric',
-    });
+  const raw = item.updatedAt;
+  if (raw) {
+    let dateObj: Date | null = null;
+    if (typeof raw === 'string') {
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) dateObj = parsed;
+    } else if (typeof (raw as { toDate?: () => Date }).toDate === 'function') {
+      dateObj = (raw as { toDate: () => Date }).toDate();
+    }
+    if (dateObj) {
+      return dateObj.toLocaleDateString('es-AR', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      });
+    }
   }
   return item.updatedAtIso || 'Reciente';
 }

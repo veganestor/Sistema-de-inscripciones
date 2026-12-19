@@ -29,7 +29,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
       try {
         const parsed = JSON.parse(this.state.message);
         if (parsed && typeof parsed.error === 'string') {
-          friendly = `Error de base de datos (${parsed.operationType} en ${parsed.path || 'colección'}): ${parsed.error}`;
+          friendly = parsed.error;
         }
       } catch {
         // plain string message

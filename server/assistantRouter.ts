@@ -1,6 +1,4 @@
 import express from 'express';
-import fs from 'node:fs';
-import path from 'node:path';
 import {
   BUILT_IN_KNOWLEDGE_BASE,
   canUserAccessHelpItem,
@@ -16,6 +14,11 @@ import type {
   HelpContentItem,
 } from '../src/types/assistant.ts';
 import type { AppSection, EducationLevel, UserPermissions, UserRole } from '../src/types/school.ts';
+import { type DatabaseSource } from './db/database.ts';
+import {
+  createRequireAuthMiddleware,
+  type LocalAuthenticatedRequest,
+} from './middleware/auth.ts';
 import {
   generateAssistantInteraction,
   GEMINI_ASSISTANT_MODEL,
@@ -47,66 +50,7 @@ const VALID_SECTIONS: AppSection[] = [
   'help',
 ];
 
-const VALID_ROLES: UserRole[] = [
-  'ADMINISTRADOR_GENERAL',
-  'ADMINISTRADOR_INSTITUCIONAL',
-  'PERSONAL_ADMINISTRATIVO',
-  'CONSULTA',
-];
-
 const VALID_EXPERIENCE: ExperienceLevel[] = ['principiante', 'intermedio', 'avanzado'];
-
-let cachedFirebaseApiKey: string | null = null;
-
-function getFirebaseApiKey(): string {
-  if (cachedFirebaseApiKey !== null) return cachedFirebaseApiKey;
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw) as { apiKey?: string };
-    cachedFirebaseApiKey = (parsed.apiKey || '').trim();
-  } catch {
-    cachedFirebaseApiKey = '';
-  }
-  return cachedFirebaseApiKey;
-}
-
-interface VerifiedTokenUser {
-  uid: string;
-  email: string;
-  emailVerified: boolean;
-}
-
-async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedTokenUser | null> {
-  const apiKey = getFirebaseApiKey();
-  if (!apiKey || !idToken || idToken.length < 20 || idToken.length > 8192) {
-    return null;
-  }
-
-  try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken }),
-      }
-    );
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean; disabled?: boolean }>;
-    };
-    const user = data.users?.[0];
-    if (!user || !user.localId || !user.email || user.disabled) return null;
-    return {
-      uid: user.localId,
-      email: user.email.toLowerCase(),
-      emailVerified: Boolean(user.emailVerified),
-    };
-  } catch {
-    return null;
-  }
-}
 
 function sanitizeRoleLabel(role: UserRole): string {
   switch (role) {
@@ -178,7 +122,7 @@ function buildSystemInstruction(params: {
     })
     .join('\n\n---\n\n');
 
-  return `Sos «${assistantName}», el asistente virtual institucional oficial de la Plataforma Multinivel y Multiinstitucional de Gestión Escolar de la Provincia de Tucumán, Argentina.
+  return `Sos «${assistantName}», el asistente virtual institucional oficial de la Plataforma Multinivel y Multiinstitucional de Gestión Escolar de la Provincia de Tucumán, Argentina (funcionando en modo local con SQLite).
 
 IDIOMA Y TONO:
 - Respondé siempre en español rioplatense/argentino cordial, profesional y cercano (tratando de «vos»).
@@ -205,68 +149,94 @@ REGLAS ESTRICTAS DE VERACIDAD, PERMISOS Y SEGURIDAD:
 2. NUNCA inventes botones, menús, pantallas, integraciones ni procedimientos que no figuren en la documentación real.
 3. Si el usuario pregunta por una función no habilitada para su rol o institución (que no figura entre sus módulos habilitados o permisos), explicale amablemente que su perfil actual no cuenta con ese permiso y que debe solicitarlo al Administrador Institucional o Administrador General.
 4. Esta versión es EXCLUSIVAMENTE INFORMATIVA: podés explicar, guiar y orientar, pero NUNCA afirmes que creaste, modificaste, eliminaste ni enviaste registros por el usuario.
-5. NUNCA solicites ni reveles contraseñas, credenciales, claves API, datos de otras instituciones ni datos personales/DNI de alumnos. Si te piden datos personales de un estudiante concreto, indicá que por privacidad y seguridad debés buscarlo directamente en el módulo «Alumnos e historial» o «Inscripciones» con tu cuenta autorizada.
+5. NUNCA solicites ni reveles contraseñas, credenciales, claves API, datos de otras instituciones ni datos personales/DNI de alumnos.
 6. Si una consulta excede lo documentado en la plataforma o no tenés la certeza de la respuesta, reconocelo honestamente y orientá al usuario a consultar con la Dirección / Administración Institucional o el Administrador General.
 
 BASE DE CONOCIMIENTOS AUTORIZADA PARA ESTA CONSULTA:
 ${kbContext || 'Sin artículos específicos adicionales; usá el resumen de la pantalla actual y orientá con claridad.'}`;
 }
 
-function classifyGeminiError(err: unknown): { status: number; message: string } {
-  const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('GEMINI_NOT_CONFIGURED')) {
-    return {
-      status: 503,
-      message:
-        'El servicio de inteligencia artificial requiere configurar GEMINI_API_KEY en el servidor (panel Settings > Secrets).',
-    };
+/**
+ * Generates an accurate, structured local offline response strictly from the authorized
+ * institutional & built-in knowledge base when operating without Internet or without GEMINI_API_KEY.
+ */
+function buildOfflineKnowledgeReply(params: {
+  context: AssistantChatRequest['context'];
+  retrievedDocs: HelpContentItem[];
+}): string {
+  const { context, retrievedDocs } = params;
+  const currentHelp = SECTION_CONTEXT_HELP[context.section] || SECTION_CONTEXT_HELP.dashboard;
+  const topDoc = retrievedDocs[0];
+
+  const lines: string[] = [];
+  lines.push('📘 Respuesta desde la Base de Conocimientos Local (sin conexión a IA externa):');
+  lines.push('');
+
+  if (topDoc) {
+    lines.push(`**${topDoc.title}**`);
+    if (topDoc.summary) {
+      lines.push(topDoc.summary);
+    }
+    if (topDoc.body) {
+      lines.push('');
+      lines.push(topDoc.body.slice(0, 700));
+    }
+    if (topDoc.steps.length > 0) {
+      lines.push('');
+      lines.push('Pasos recomendados:');
+      topDoc.steps.slice(0, 6).forEach((s, idx) => {
+        lines.push(`${idx + 1}. ${s.title}: ${s.detail}`);
+      });
+    }
+    if (topDoc.commonErrors.length > 0) {
+      lines.push('');
+      lines.push('Solución de problemas frecuentes:');
+      topDoc.commonErrors.slice(0, 3).forEach((e) => {
+        lines.push(`• ${e.problem} → ${e.solution}`);
+      });
+    }
+    if (retrievedDocs.length > 1) {
+      lines.push('');
+      lines.push(
+        `También podés consultar en el Centro de Ayuda: ${retrievedDocs
+          .slice(1, 3)
+          .map((d) => `«${d.title}»`)
+          .join(', ')}.`
+      );
+    }
+  } else {
+    lines.push(`Estás en el módulo **${currentHelp.moduleTitle}** (${context.institutionName}, ciclo ${context.selectedYear}).`);
+    lines.push(currentHelp.purpose);
+    lines.push('');
+    lines.push('Pasos habituales en esta pantalla:');
+    currentHelp.typicalSteps.slice(0, 5).forEach((step, idx) => {
+      lines.push(`${idx + 1}. ${step}`);
+    });
+    lines.push('');
+    lines.push(`Permisos requeridos: ${currentHelp.requiredPermissions}`);
   }
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED') || raw.includes('403')) {
-    return {
-      status: 502,
-      message:
-        'No se pudo autenticar la consulta con Gemini API. Verificá la clave configurada en Settings > Secrets.',
-    };
-  }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
-    return {
-      status: 429,
-      message:
-        'El asistente alcanzó temporalmente el límite de consultas. Esperá unos segundos y volvé a intentarlo.',
-    };
-  }
-  return {
-    status: 502,
-    message:
-      'Ocurrió un inconveniente temporal al consultar al Asistente Virtual. Intentá nuevamente en unos instantes.',
-  };
+
+  return lines.join('\n');
 }
 
-export function createAssistantRouter(): express.Router {
+export function createAssistantRouter(dbSource: DatabaseSource): express.Router {
   const router = express.Router();
+  const requireAuth = createRequireAuthMiddleware(dbSource);
 
   router.get('/health', (_req, res) => {
     res.json({
       ok: true,
       configured: isGeminiConfigured(),
+      offlineKbReady: true,
       model: GEMINI_ASSISTANT_MODEL,
       actionCapabilityMode: 'informational_only',
     });
   });
 
-  router.post('/chat', async (req, res) => {
-    // 1. Verify authenticated Firebase user via Bearer ID token
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    const verifiedUser = await verifyFirebaseIdToken(token);
-    if (!verifiedUser || !verifiedUser.emailVerified) {
-      res.status(401).json({
-        error: 'Sesión institucional no válida o vencida. Volvé a iniciar sesión para usar el asistente.',
-      });
-      return;
-    }
+  router.post('/chat', requireAuth, async (req: LocalAuthenticatedRequest, res) => {
+    const authUser = req.localUser!;
 
-    // 2. Validate payload structure
+    // 1. Validate payload structure
     const body = req.body as Partial<AssistantChatRequest> | undefined;
     const message = typeof body?.message === 'string' ? body.message.trim() : '';
     if (!message || message.length > 2000) {
@@ -285,9 +255,6 @@ export function createAssistantRouter(): express.Router {
     const section: AppSection = VALID_SECTIONS.includes(ctx.section as AppSection)
       ? (ctx.section as AppSection)
       : 'dashboard';
-    const userRole: UserRole = VALID_ROLES.includes(ctx.userRole as UserRole)
-      ? (ctx.userRole as UserRole)
-      : 'CONSULTA';
     const experienceLevel: ExperienceLevel = VALID_EXPERIENCE.includes(
       body?.experienceLevel as ExperienceLevel
     )
@@ -305,32 +272,26 @@ export function createAssistantRouter(): express.Router {
         ) as AppSection[])
       : ['dashboard', 'enrollments', 'students', 'comparison', 'help'];
 
-    const permissions: UserPermissions = {
-      canManageInstitutions: Boolean(ctx.permissions?.canManageInstitutions),
-      canManageUsers: Boolean(ctx.permissions?.canManageUsers),
-      canConfigureAcademic: Boolean(ctx.permissions?.canConfigureAcademic),
-      canCreateEnrollments: Boolean(ctx.permissions?.canCreateEnrollments),
-      canEditEnrollments: Boolean(ctx.permissions?.canEditEnrollments),
-      canDeleteEnrollments: Boolean(ctx.permissions?.canDeleteEnrollments),
-      canGeneratePdf: Boolean(ctx.permissions?.canGeneratePdf),
-      canExportExcel: Boolean(ctx.permissions?.canExportExcel),
-      canViewAudit: Boolean(ctx.permissions?.canViewAudit),
-    };
+    // Always derive authoritative role, permissions, user name, and institution scope from server session
+    const effectiveInstitutionId =
+      authUser.role === 'ADMINISTRADOR_GENERAL'
+        ? String(ctx.institutionId || authUser.institutionId || '').slice(0, 128)
+        : authUser.institutionId;
 
     const sanitizedContext: AssistantChatRequest['context'] = {
       section,
       selectedYear: Number.isFinite(Number(ctx.selectedYear)) ? Number(ctx.selectedYear) : 2027,
-      institutionId: String(ctx.institutionId || '').slice(0, 128),
+      institutionId: effectiveInstitutionId,
       institutionName: String(ctx.institutionName || 'Institución Educativa').slice(0, 160),
       educationLevel: (ctx.educationLevel || 'Educación Secundaria') as EducationLevel,
       modality: String(ctx.modality || 'Educación Común').slice(0, 80),
-      userRole,
-      userName: String(ctx.userName || 'Usuario institucional').slice(0, 100),
-      permissions,
+      userRole: authUser.role,
+      userName: authUser.fullName || 'Usuario institucional',
+      permissions: authUser.permissions,
       enabledModules,
     };
 
-    // 3. Build authorized Knowledge Base strictly filtered by role, permissions, level & institution
+    // 2. Build authorized Knowledge Base strictly filtered by role, permissions, level & institution
     const authorizedBuiltIn = BUILT_IN_KNOWLEDGE_BASE.filter((item) =>
       canUserAccessHelpItem(item, {
         userRole: sanitizedContext.userRole,
@@ -386,59 +347,76 @@ export function createAssistantRouter(): express.Router {
       maxResults: 6,
     });
 
-    const systemInstruction = buildSystemInstruction({
-      assistantName,
-      experienceLevel,
-      context: sanitizedContext,
-      retrievedDocs: relevantDocs,
-    });
+    const currentSectionHelp = SECTION_CONTEXT_HELP[section] || SECTION_CONTEXT_HELP.dashboard;
+    const relatedTutorials = relevantDocs
+      .filter((d) => d.contentType === 'tutorial' || d.tourId)
+      .slice(0, 3)
+      .map((d) => ({
+        id: d.id,
+        title: d.title,
+        module: d.module,
+        tourId: d.tourId,
+      }));
 
-    const sanitizedHistory = Array.isArray(body?.history)
-      ? body.history
-          .filter(
-            (h): h is { role: 'user' | 'assistant'; text: string } =>
-              (h?.role === 'user' || h?.role === 'assistant') && typeof h?.text === 'string'
-          )
-          .slice(-10)
-          .map((h) => ({ role: h.role, text: h.text.slice(0, 2000) }))
-      : [];
+    const suggestedQuestions = currentSectionHelp.suggestedQuestions
+      .filter((q) => q.toLowerCase() !== message.toLowerCase())
+      .slice(0, 3);
 
-    // 4. Call Gemini API server-side via Interactions API
-    try {
-      const reply = await generateAssistantInteraction({
-        systemInstruction,
-        history: sanitizedHistory,
-        userMessage: message,
+    // 3. Use Gemini API when configured and reachable; degrade gracefully to local offline KB otherwise
+    let reply = '';
+    let responseMode: 'gemini_ai' | 'offline_kb' = 'offline_kb';
+
+    if (isGeminiConfigured()) {
+      const systemInstruction = buildSystemInstruction({
+        assistantName,
+        experienceLevel,
+        context: sanitizedContext,
+        retrievedDocs: relevantDocs,
       });
 
-      const currentSectionHelp = SECTION_CONTEXT_HELP[section] || SECTION_CONTEXT_HELP.dashboard;
-      const relatedTutorials = relevantDocs
-        .filter((d) => d.contentType === 'tutorial' || d.tourId)
-        .slice(0, 3)
-        .map((d) => ({
-          id: d.id,
-          title: d.title,
-          module: d.module,
-          tourId: d.tourId,
-        }));
+      const sanitizedHistory = Array.isArray(body?.history)
+        ? body.history
+            .filter(
+              (h): h is { role: 'user' | 'assistant'; text: string } =>
+                (h?.role === 'user' || h?.role === 'assistant') && typeof h?.text === 'string'
+            )
+            .slice(-10)
+            .map((h) => ({ role: h.role, text: h.text.slice(0, 2000) }))
+        : [];
 
-      const suggestedQuestions = currentSectionHelp.suggestedQuestions
-        .filter((q) => q.toLowerCase() !== message.toLowerCase())
-        .slice(0, 3);
-
-      const responsePayload: AssistantChatResponse = {
-        reply,
-        suggestedQuestions,
-        relatedTutorials,
-        matchedSources: relevantDocs.slice(0, 4).map((d) => d.title),
-        actionCapabilityMode: 'informational_only',
-      };
-
-      res.json(responsePayload);
-    } catch (err) {
-      const mapped = classifyGeminiError(err);
-      res.status(mapped.status).json({ error: mapped.message });
+      try {
+        reply = await generateAssistantInteraction({
+          systemInstruction,
+          history: sanitizedHistory,
+          userMessage: message,
+        });
+        responseMode = 'gemini_ai';
+      } catch (err) {
+        console.warn('Gemini no disponible o sin conexión; usando base de conocimientos local:', err);
+        reply = buildOfflineKnowledgeReply({
+          context: sanitizedContext,
+          retrievedDocs: relevantDocs,
+        });
+        responseMode = 'offline_kb';
+      }
+    } else {
+      reply = buildOfflineKnowledgeReply({
+        context: sanitizedContext,
+        retrievedDocs: relevantDocs,
+      });
+      responseMode = 'offline_kb';
     }
+
+    const responsePayload: AssistantChatResponse & { responseMode: 'gemini_ai' | 'offline_kb' } = {
+      reply,
+      suggestedQuestions,
+      relatedTutorials,
+      matchedSources: relevantDocs.slice(0, 4).map((d) => d.title),
+      actionCapabilityMode: 'informational_only',
+      responseMode,
+    };
+
+    res.json(responsePayload);
   });
 
   return router;

@@ -16,9 +16,11 @@ import {
   LEVEL_METADATA,
   TUCUMAN_ORIENTATIONS,
 } from '../lib/tucumanTemplates';
+import { BackupSettingsPanel } from './BackupSettingsPanel';
 import {
   FIELD_LIMITS,
   type AcademicYear,
+  type AppUser,
   type CourseOffering,
   type Enrollment,
   type Institution,
@@ -27,13 +29,16 @@ import {
 } from '../types/school';
 
 interface SettingsViewProps {
+  actor: AppUser;
   institution: Institution;
   selectedYear: number;
   academicYears: AcademicYear[];
   offerings: CourseOffering[];
   enrollments: Enrollment[];
   canManageInstitutions: boolean;
+  initialTab?: 'years' | 'offerings' | 'backups';
   onOpenInstitutionsConfig: () => void;
+  onDatabaseRestored?: () => Promise<void>;
   onCreateYear: (params: {
     year: number;
     status: YearStatus;
@@ -74,19 +79,22 @@ interface SettingsViewProps {
   onCopyOfferingsBetweenYears: (sourceYear: number, targetYear: AcademicYear) => Promise<number>;
 }
 
-type SettingsTab = 'years' | 'offerings';
+type SettingsTab = 'years' | 'offerings' | 'backups';
 
 const INPUT_CLASS =
   'w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0F3D6E] dark:focus:border-sky-400';
 
 export function SettingsView({
+  actor,
   institution,
   selectedYear,
   academicYears,
   offerings,
   enrollments,
   canManageInstitutions,
+  initialTab = 'years',
   onOpenInstitutionsConfig,
+  onDatabaseRestored,
   onCreateYear,
   onUpdateYear,
   onSetDefaultYear,
@@ -98,7 +106,7 @@ export function SettingsView({
   const levelMeta =
     LEVEL_METADATA[institution.educationLevel] || LEVEL_METADATA['Educación Secundaria'];
 
-  const [tab, setTab] = useState<SettingsTab>('years');
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
 
   const sortedYears = useMemo(
     () => [...academicYears].sort((a, b) => a.year - b.year),
@@ -329,6 +337,7 @@ export function SettingsView({
             {[
               { id: 'years' as const, label: 'Ciclos lectivos (Años)' },
               { id: 'offerings' as const, label: `Oferta (${levelMeta.unitPlural})` },
+              { id: 'backups' as const, label: 'Copias de seguridad' },
             ].map((item) => (
               <button
                 key={item.id}
@@ -945,6 +954,11 @@ export function SettingsView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* TAB 3: LOCAL SQLITE BACKUPS & RECOVERY */}
+      {tab === 'backups' && (
+        <BackupSettingsPanel actor={actor} onDatabaseRestored={onDatabaseRestored} />
       )}
     </div>
   );

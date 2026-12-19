@@ -2,12 +2,12 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Edit3,
+  Eye,
+  EyeOff,
   KeyRound,
-  Mail,
   Plus,
   RefreshCw,
   Shield,
-  Trash2,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -16,16 +16,14 @@ import {
   getDefaultPermissionsForRole,
 } from '../lib/tucumanTemplates';
 import {
-  createOrUpdateUserInvite,
-  deleteUserInvite,
-  loadUsersAndInvites,
-  updateAppUser,
+  createLocalUser,
+  loadLocalUsers,
+  updateLocalUser,
 } from '../services/schoolService';
 import type {
   AccountStatus,
   AppUser,
   Institution,
-  UserInvite,
   UserPermissions,
   UserRole,
 } from '../types/school';
@@ -42,7 +40,7 @@ const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
   { key: 'canDeleteEnrollments', label: 'Eliminar inscripciones' },
   { key: 'canGeneratePdf', label: 'Generar e imprimir fichas PDF' },
   { key: 'canExportExcel', label: 'Exportar planillas Excel' },
-  { key: 'canConfigureAcademic', label: 'Configurar años y oferta académica' },
+  { key: 'canConfigureAcademic', label: 'Configurar años, oferta y copias de seguridad' },
   { key: 'canViewAudit', label: 'Consultar historial de auditoría' },
   { key: 'canManageUsers', label: 'Administrar usuarios institucionales' },
   { key: 'canManageInstitutions', label: 'Administrar perfil institucional' },
@@ -51,13 +49,12 @@ const PERMISSION_LABELS: { key: keyof UserPermissions; label: string }[] = [
 export function UsersView({ actor, institutions, activeInstitution }: UsersViewProps) {
   const isGeneralAdmin = actor.role === 'ADMINISTRADOR_GENERAL';
   const [users, setUsers] = useState<AppUser[]>([]);
-  const [invites, setInvites] = useState<UserInvite[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   // Editor modal state
-  const [modalMode, setModalMode] = useState<'closed' | 'invite' | 'editUser'>('closed');
+  const [modalMode, setModalMode] = useState<'closed' | 'create' | 'editUser'>('closed');
   const [editingUser, setEditingUser] = useState<AppUser | null>(null);
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
@@ -66,6 +63,9 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
   const [institutionId, setInstitutionId] = useState(activeInstitution.id);
   const [role, setRole] = useState<UserRole>('PERSONAL_ADMINISTRATIVO');
   const [status, setStatus] = useState<AccountStatus>('active');
+  const [password, setPassword] = useState('');
+  const [mustChangePassword, setMustChangePassword] = useState(true);
+  const [showPassword, setShowPassword] = useState(false);
   const [permissions, setPermissions] = useState<UserPermissions>(
     getDefaultPermissionsForRole('PERSONAL_ADMINISTRATIVO')
   );
@@ -77,21 +77,20 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
     setLoading(true);
     setError(null);
     try {
-      const data = await loadUsersAndInvites(actor, activeInstitution.id);
-      setUsers(data.users);
-      setInvites(data.invites);
+      const list = await loadLocalUsers(isGeneralAdmin ? undefined : activeInstitution.id);
+      setUsers(list);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudieron cargar los usuarios.');
     } finally {
       setLoading(false);
     }
-  }, [actor, activeInstitution.id]);
+  }, [isGeneralAdmin, activeInstitution.id]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const openNewInvite = () => {
+  const openNewUser = () => {
     setEditingUser(null);
     setEmail('');
     setFullName('');
@@ -100,22 +99,11 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
     setInstitutionId(activeInstitution.id);
     setRole('PERSONAL_ADMINISTRATIVO');
     setStatus('active');
+    setPassword('');
+    setMustChangePassword(true);
+    setShowPassword(false);
     setPermissions(getDefaultPermissionsForRole('PERSONAL_ADMINISTRATIVO'));
-    setModalMode('invite');
-    setError(null);
-  };
-
-  const openEditInvite = (inv: UserInvite) => {
-    setEditingUser(null);
-    setEmail(inv.email);
-    setFullName(inv.fullName);
-    setUsername(inv.username);
-    setJobTitle(inv.jobTitle);
-    setInstitutionId(inv.institutionId);
-    setRole(inv.role);
-    setStatus(inv.status);
-    setPermissions(inv.permissions);
-    setModalMode('invite');
+    setModalMode('create');
     setError(null);
   };
 
@@ -125,9 +113,12 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
     setFullName(u.fullName);
     setUsername(u.username);
     setJobTitle(u.jobTitle);
-    setInstitutionId(u.institutionId);
+    setInstitutionId(u.institutionId || activeInstitution.id);
     setRole(u.role);
     setStatus(u.status);
+    setPassword('');
+    setMustChangePassword(Boolean(u.mustChangePassword));
+    setShowPassword(false);
     setPermissions(u.permissions);
     setModalMode('editUser');
     setError(null);
@@ -147,37 +138,47 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
     setSaving(true);
     setError(null);
     try {
-      if (modalMode === 'invite') {
-        if (!email.includes('@')) {
-          setError('Ingresá un correo electrónico de Google válido.');
+      if (modalMode === 'create') {
+        if (password.length < 8) {
+          setError('La contraseña inicial debe tener al menos 8 caracteres con letras y números.');
           setSaving(false);
           return;
         }
-        await createOrUpdateUserInvite({
-          email,
-          fullName,
-          username,
-          jobTitle,
-          institutionId,
+        await createLocalUser({
+          fullName: fullName.trim(),
+          username: username.trim(),
+          email: email.trim(),
+          jobTitle: jobTitle.trim(),
+          institutionId: role === 'ADMINISTRADOR_GENERAL' ? '' : institutionId,
           role,
           status,
+          password,
+          mustChangePassword,
           permissions,
-          actor,
         });
-        setFeedback(`Acceso habilitado para ${email.toLowerCase()}. Al iniciar sesión con Google tomará su rol automáticamente.`);
+        setFeedback(`Usuario @${username.trim().toLowerCase()} creado correctamente en SQLite local.`);
       } else if (modalMode === 'editUser' && editingUser) {
-        await updateAppUser({
-          targetUser: editingUser,
-          fullName,
-          username,
-          jobTitle,
-          institutionId,
+        if (password && password.length < 8) {
+          setError('La nueva contraseña debe tener al menos 8 caracteres con letras y números.');
+          setSaving(false);
+          return;
+        }
+        await updateLocalUser(editingUser.id, {
+          fullName: fullName.trim(),
+          email: email.trim(),
+          jobTitle: jobTitle.trim(),
+          institutionId: role === 'ADMINISTRADOR_GENERAL' ? '' : institutionId,
           role,
           status,
           permissions,
-          actor,
+          newPassword: password || undefined,
+          mustChangePassword,
         });
-        setFeedback(`Cuenta de ${fullName} actualizada correctamente.`);
+        setFeedback(
+          password
+            ? `Cuenta de ${fullName.trim()} actualizada y contraseña restablecida correctamente.`
+            : `Cuenta de ${fullName.trim()} actualizada correctamente.`
+        );
       }
       setModalMode('closed');
       await refresh();
@@ -186,17 +187,6 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
       setError(err instanceof Error ? err.message : 'Error al guardar el usuario.');
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleRevokeInvite = async (inv: UserInvite) => {
-    try {
-      await deleteUserInvite(inv, actor);
-      await refresh();
-      setFeedback(`Autorización revocada para ${inv.email}.`);
-      window.setTimeout(() => setFeedback(null), 4000);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo revocar la invitación.');
     }
   };
 
@@ -209,8 +199,6 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
       ]
     : ['ADMINISTRADOR_INSTITUCIONAL', 'PERSONAL_ADMINISTRATIVO', 'CONSULTA'];
 
-  const unclaimedInvites = invites.filter((i) => !i.claimedByUid);
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -219,7 +207,7 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
             Gestión de Usuarios y Permisos
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Cuentas individuales con trazabilidad nominal obligatoria y aislamiento por institución.
+            Cuentas locales con usuario y contraseña cifrada, trazabilidad nominal obligatoria y aislamiento por institución.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -233,11 +221,11 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
           </button>
           <button
             type="button"
-            onClick={openNewInvite}
+            onClick={openNewUser}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F3D6E] hover:bg-[#0B2F56] rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
-            Habilitar usuario
+            Nuevo usuario local
           </button>
         </div>
       </div>
@@ -248,19 +236,19 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
           <span>{feedback}</span>
         </div>
       )}
-      {error && (
+      {error && modalMode === 'closed' && (
         <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-md text-xs text-rose-800 dark:text-rose-200">
           {error}
         </div>
       )}
 
-      {/* Active Users Table */}
+      {/* Active Local Users Table */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <UserCheck className="w-4 h-4 text-[#0F3D6E] dark:text-sky-400" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              Cuentas activas y registradas ({users.length})
+              Cuentas locales registradas ({users.length})
             </h3>
           </div>
           <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -288,7 +276,7 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                   (u.role !== 'ADMINISTRADOR_GENERAL' && u.institutionId === actor.institutionId);
                 return (
                   <tr
-                    key={u.uid}
+                    key={u.id}
                     className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                   >
                     <td className="py-3 px-4">
@@ -302,7 +290,7 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                     </td>
                     <td className="py-3 px-3">
                       <div className="font-mono text-slate-800 dark:text-slate-200">@{u.username}</div>
-                      <div className="text-slate-500 dark:text-slate-400">{u.email}</div>
+                      <div className="text-slate-500 dark:text-slate-400">{u.email || 'Sin correo'}</div>
                     </td>
                     <td className="py-3 px-3 text-slate-700 dark:text-slate-300">
                       {u.role === 'ADMINISTRADOR_GENERAL'
@@ -322,6 +310,11 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                       >
                         {u.status === 'active' ? 'Activo' : 'Inactivo'}
                       </span>
+                      {u.mustChangePassword && (
+                        <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                          Debe cambiar clave
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right">
                       {canModifyThis && (
@@ -350,89 +343,7 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
         </div>
       </div>
 
-      {/* Pending Pre-Authorized Invites */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Mail className="w-4 h-4 text-[#0F3D6E] dark:text-sky-400" />
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              Accesos preautorizados pendientes de primer ingreso ({unclaimedInvites.length})
-            </h3>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 text-left text-[11px] uppercase text-slate-500 dark:text-slate-400">
-                <th className="py-2.5 px-4">Nombre y Cargo</th>
-                <th className="py-2.5 px-3">Correo autorizado</th>
-                <th className="py-2.5 px-3">Institución</th>
-                <th className="py-2.5 px-3">Rol asignado</th>
-                <th className="py-2.5 px-3">Estado</th>
-                <th className="py-2.5 px-4 text-right">Acciones</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {unclaimedInvites.map((inv) => {
-                const inst = instMap.get(inv.institutionId);
-                return (
-                  <tr key={inv.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">{inv.fullName}</div>
-                      <div className="text-slate-500 dark:text-slate-400">{inv.jobTitle || '—'}</div>
-                    </td>
-                    <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300">{inv.email}</td>
-                    <td className="py-3 px-3 text-slate-700 dark:text-slate-300">
-                      {inst?.officialName || inv.institutionId}
-                    </td>
-                    <td className="py-3 px-3 font-medium text-[#0F3D6E] dark:text-sky-400">
-                      {formatRoleLabel(inv.role)}
-                    </td>
-                    <td className="py-3 px-3">
-                      <span
-                        className={
-                          inv.status === 'active'
-                            ? 'text-amber-700 dark:text-amber-400 font-medium'
-                            : 'text-slate-500'
-                        }
-                      >
-                        {inv.status === 'active' ? 'Pendiente de ingreso' : 'Deshabilitado'}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-right space-x-3">
-                      <button
-                        type="button"
-                        onClick={() => openEditInvite(inv)}
-                        className="text-xs font-medium text-[#0F3D6E] dark:text-sky-400 hover:underline"
-                      >
-                        Editar
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleRevokeInvite(inv)}
-                        className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline inline-flex items-center gap-1"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        Revocar
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })}
-              {!loading && unclaimedInvites.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-500 dark:text-slate-400">
-                    No hay invitaciones pendientes. Usá «Habilitar usuario» para autorizar personal administrativo o directivo.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Create / Edit Modal */}
+      {/* Create / Edit Local User Modal */}
       {modalMode !== 'closed' && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-full max-w-2xl overflow-hidden my-6">
@@ -440,8 +351,8 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
               <div className="flex items-center gap-2">
                 <Shield className="w-4 h-4 text-[#0F3D6E] dark:text-sky-400" />
                 <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                  {modalMode === 'invite'
-                    ? 'Habilitar nuevo usuario por correo institucional / Google'
+                  {modalMode === 'create'
+                    ? 'Crear nueva cuenta de usuario local'
                     : `Editar cuenta — ${editingUser?.fullName}`}
                 </h3>
               </div>
@@ -456,21 +367,13 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
             </div>
 
             <form onSubmit={handleSave} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Correo electrónico (cuenta Google) *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    disabled={modalMode === 'editUser'}
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="secretaria.escuela@gmail.com"
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 disabled:opacity-60"
-                  />
+              {error && (
+                <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-md text-xs text-rose-800 dark:text-rose-200">
+                  {error}
                 </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Nombre y apellido completo *
@@ -490,10 +393,23 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                   <input
                     type="text"
                     required
+                    disabled={modalMode === 'editUser'}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="ej.: m.gonzalez"
-                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                    className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Correo electrónico (opcional)
+                  </label>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="secretaria@escuela.edu.ar"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
                   />
                 </div>
                 <div>
@@ -507,23 +423,6 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                     placeholder="Secretario/a, Preceptor/a, Director/a..."
                     className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
                   />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Institución asignada *
-                  </label>
-                  <select
-                    disabled={!isGeneralAdmin}
-                    value={institutionId}
-                    onChange={(e) => setInstitutionId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 disabled:opacity-60"
-                  >
-                    {institutions.map((inst) => (
-                      <option key={inst.id} value={inst.id}>
-                        {inst.officialName} ({inst.educationLevel})
-                      </option>
-                    ))}
-                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -543,6 +442,26 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Institución asignada {role === 'ADMINISTRADOR_GENERAL' ? '(Global)' : '*'}
+                  </label>
+                  <select
+                    disabled={!isGeneralAdmin || role === 'ADMINISTRADOR_GENERAL'}
+                    value={role === 'ADMINISTRADOR_GENERAL' ? '' : institutionId}
+                    onChange={(e) => setInstitutionId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                  >
+                    {role === 'ADMINISTRADOR_GENERAL' && (
+                      <option value="">Todas las instituciones</option>
+                    )}
+                    {institutions.map((inst) => (
+                      <option key={inst.id} value={inst.id}>
+                        {inst.officialName} ({inst.educationLevel})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Estado de la cuenta
                   </label>
                   <select
@@ -554,7 +473,48 @@ export function UsersView({ actor, institutions, activeInstitution }: UsersViewP
                     <option value="inactive">Inactivo (Acceso bloqueado)</option>
                   </select>
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    {modalMode === 'create'
+                      ? 'Contraseña inicial *'
+                      : 'Restablecer contraseña (opcional)'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      required={modalMode === 'create'}
+                      minLength={modalMode === 'create' ? 8 : undefined}
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder={
+                        modalMode === 'create'
+                          ? 'Mín. 8 caracteres (letras y números)'
+                          : 'Dejar vacío para mantener la actual'
+                      }
+                      className="w-full px-3 py-2 pr-9 text-sm bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                      aria-label={showPassword ? 'Ocultar contraseña' : 'Mostrar contraseña'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mustChangePassword}
+                  onChange={(e) => setMustChangePassword(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Solicitar cambio de contraseña en el próximo inicio de sesión</span>
+              </label>
 
               <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-2.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
